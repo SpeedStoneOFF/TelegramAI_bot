@@ -6,6 +6,7 @@ from app.database.models import (
     Conversation,
     Message,
     ConversationMemory,
+    Admin,
 )
 
 
@@ -186,4 +187,68 @@ async def get_new_messages_for_memory(
         }
         for message in messages
     ]
+
+async def is_additional_admin(
+    session: AsyncSession,
+    telegram_id: int,
+) -> bool:
+    """Проверяет, является ли пользователь дополнительным администратором."""
+
+    result = await session.execute(
+        select(Admin).where(Admin.telegram_id == telegram_id)
+    )
+
+    return result.scalar_one_or_none() is not None
+
+
+async def add_admin(
+    session: AsyncSession,
+    telegram_id: int,
+    added_by: int,
+) -> bool:
+    """Добавляет нового администратора."""
+
+    if await is_additional_admin(session, telegram_id):
+        return False
+
+    admin = Admin(
+        telegram_id=telegram_id,
+        added_by=added_by,
+    )
+
+    session.add(admin)
+    await session.flush()
+
+    return True
+
+
+async def get_admins(session: AsyncSession) -> list[Admin]:
+    """Возвращает список дополнительных администраторов."""
+
+    result = await session.execute(
+        select(Admin).order_by(Admin.created_at)
+    )
+
+    return list(result.scalars().all())
+
+
+async def remove_admin(
+    session: AsyncSession,
+    telegram_id: int,
+) -> bool:
+    """Удаляет дополнительного администратора."""
+
+    result = await session.execute(
+        select(Admin).where(Admin.telegram_id == telegram_id)
+    )
+
+    admin = result.scalar_one_or_none()
+
+    if admin is None:
+        return False
+
+    await session.delete(admin)
+    await session.flush()
+
+    return True
 

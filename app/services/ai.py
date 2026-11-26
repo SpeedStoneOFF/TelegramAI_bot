@@ -23,6 +23,7 @@ async def generate_response(
     try:
         response = await client.responses.create(
             model=settings.openai_model,
+            tools=[{"type": "web_search"}],
             instructions=(
                 "Ты полезный AI-ассистент в Telegram. "
                 "Отвечай на русском языке, если пользователь "
@@ -33,7 +34,27 @@ async def generate_response(
             input=conversation_history,
         )
 
-        return response.output_text
+        answer = response.output_text
+
+        sources = []
+        seen_urls = set()
+
+        for item in response.output:
+            if item.type == "message":
+                for content in item.content:
+                    for annotation in getattr(content, "annotations", []):
+                        if annotation.type == "url_citation":
+                            url = annotation.url
+                            title = annotation.title
+
+                            if url and url not in seen_urls:
+                                seen_urls.add(url)
+                                sources.append(f"• {title}\n{url}")
+
+        if sources:
+            answer += "\n\nИсточники:\n" + "\n".join(sources)
+
+        return answer
 
     except RateLimitError:
         logging.exception("Ошибка лимита или баланса OpenAI")

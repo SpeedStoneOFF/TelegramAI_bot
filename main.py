@@ -3,10 +3,11 @@ import logging
 
 from aiogram import Bot, Dispatcher
 from aiogram.types import BotCommand
+from aiogram.fsm.storage.memory import MemoryStorage
 
 from app.config import settings
 from app.database import create_db, close_db
-from app.handlers import start, chat, clear
+from app.handlers import start, chat, clear, admin
 
 
 async def main():
@@ -22,14 +23,16 @@ async def main():
     await bot.set_my_commands([
         BotCommand(command="start", description="Запустить бота"),
         BotCommand(command="clear", description="Очистить контекст диалога"),
+        BotCommand(command="admin", description="Панель администратора"),
     ])
 
     # Создаём диспетчер
-    dp = Dispatcher()
+    dp = Dispatcher(storage=MemoryStorage())
 
     # Подключаем обработчики
     dp.include_router(start.router)
     dp.include_router(clear.router)
+    dp.include_router(admin.router)
     dp.include_router(chat.router)
 
     # Создаём таблицы базы данных
