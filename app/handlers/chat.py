@@ -1,0 +1,226 @@
+import asyncio
+import logging
+import time
+from collections import defaultdict, deque
+
+from aiogram import Router
+from aiogram.types import Message
+from sqlalchemy.exc import SQLAlchemyError
+from openai import RateLimitError, APIConnectionError, APIStatusError
+
+from app.database import async_session
+from app.database.operations import (
+    get_or_create_user,
+    get_or_create_conversation,
+    save_message,
+    get_conversation_history,
+    get_conversation_memory,
+    save_conversation_memory,
+    get_new_messages_for_memory,
+)
+from app.services.ai import generate_response, update_memory
+
+
+router = Router()
+
+user_locks: dict[int, asyncio.Lock] = {}
+
+# Ограничение частоты запросов
+REQUEST_LIMIT = 5
+REQUEST_WINDOW = 10
+MAX_MESSAGE_LENGTH = 10_000
+
+user_requests: dict[int, deque[float]] = defaultdict(deque)
+
+
+def is_rate_limited(user_id: int) -> bool:
+    """Проверяет, не превысил ли пользователь лимит запросов."""
+    current_time = time.monotonic()
+    requests = user_requests[user_id]
+
+    # Удаляем запросы старше 10 секунд
+    while requests and current_time - requests[0] >= REQUEST_WINDOW:
+        requests.popleft()
+
+    if len(requests) >= REQUEST_LIMIT:
+        return True
+
+    requests.append(current_time)
+    return False
+
+
+async def send_long_message(message: Message, text: str):
+    """Отправляет длинный текст несколькими сообщениями."""
+    max_length = 4000
+
+    for i in range(0, len(text), max_length):
+        await message.answer(text[i:i + max_length])
+
+
+@router.message()
+async def chat_handler(message: Message):
+    user_id = message.from_user.id
+
+    if message.text and len(message.text) > MAX_MESSAGE_LENGTH:
+        await message.answer(
+            "Сообщение слишком длинное. "
+            "Максимальная длина — 10 000 символов."
+        )
+        return
+
+    if is_rate_limited(user_id):
+        await message.answer(
+            "Слишком много запросов. "
+            "Подожди немного и попробуй снова."
+        )
+        return
+
+    if user_id not in user_locks:
+        user_locks[user_id] = asyncio.Lock()
+
+    async with user_locks[user_id]:
+        await process_message(message)
+
+
+
+async def process_message(message: Message):
+    if not message.text:
+        await message.answer(
+            "Пока я умею обрабатывать только текстовые сообщения."
+        )
+        return
+
+    try:
+        await message.bot.send_chat_action(
+            chat_id=message.chat.id,
+            action="typing"
+        )
+
+        # Получаем историю и долгосрочную память
+        async with async_session() as session:
+            async with session.begin():
+                user = await get_or_create_user(
+                    session,
+                    telegram_id=message.from_user.id,
+                    username=message.from_user.username,
+                )
+
+                conversation = await get_or_create_conversation(
+                    session,
+                    user_id=user.id,
+                )
+
+                conversation_id = conversation.id
+
+                summary, last_message_id = await get_conversation_memory(
+                    session,
+                    conversation_id,
+                )
+
+                history = await get_conversation_history(
+                    session,
+                    conversation_id,
+                )
+
+        # Добавляем долгосрочную память в контекст GPT
+        if summary:
+            history.insert(0, {
+                "role": "developer",
+                "content": (
+                    "Дополнительная долгосрочная память о предыдущих "
+                    "разговорах с пользователем:\n" + summary
+                ),
+            })
+
+        history.append({
+            "role": "user",
+            "content": message.text,
+        })
+
+        answer = await generate_response(history)
+
+        # Сохраняем переписку
+        async with async_session() as session:
+            async with session.begin():
+                await save_message(
+                    session,
+                    conversation_id,
+                    "user",
+                    message.text,
+                )
+
+                await save_message(
+                    session,
+                    conversation_id,
+                    "assistant",
+                    answer,
+                )
+
+        # Пробуем обновить долгосрочную память
+        try:
+            async with async_session() as session:
+                summary, last_message_id = await get_conversation_memory(
+                    session,
+                    conversation_id,
+                )
+
+                new_messages = await get_new_messages_for_memory(
+                    session,
+                    conversation_id,
+                    last_message_id,
+                )
+
+            # Обновляем память каждые 10 новых сообщений
+            if len(new_messages) >= 10:
+                new_summary = await update_memory(
+                    summary,
+                    new_messages,
+                )
+
+                new_last_message_id = new_messages[-1]["id"]
+
+                async with async_session() as session:
+                    async with session.begin():
+                        await save_conversation_memory(
+                            session,
+                            conversation_id,
+                            new_summary,
+                            new_last_message_id,
+                        )
+
+        except Exception:
+            logging.exception(
+                "Не удалось обновить долгосрочную память"
+            )
+
+        await send_long_message(message, answer)
+
+    except SQLAlchemyError:
+        logging.exception("Ошибка при работе с базой данных")
+        await message.answer(
+            "Произошла ошибка при сохранении переписки."
+        )
+
+    except RateLimitError:
+        logging.exception("Ошибка лимита или баланса OpenAI")
+        await message.answer(
+            "Сейчас AI временно недоступен. Попробуй повторить запрос немного позже."
+        )
+
+    except APIConnectionError:
+        logging.exception("Ошибка подключения к OpenAI")
+        await message.answer(
+            "Не удалось подключиться к AI. Проверь интернет и попробуй позже."
+        )
+
+    except APIStatusError:
+        logging.exception("Ошибка API OpenAI")
+        await message.answer(
+            "Сервис AI временно вернул ошибку. Попробуй позже."
+        )
+
+    except Exception:
+        logging.exception("Ошибка при обработке сообщения")
+        await message.answer(
+            "Произошла непредвиденная ошибка. Попробуй позже."
+        )

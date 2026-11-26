@@ -1,0 +1,80 @@
+import logging
+
+from openai import (
+    AsyncOpenAI,
+    RateLimitError,
+    APIConnectionError,
+    APIStatusError,
+)
+
+from app.config import settings
+
+client = AsyncOpenAI(
+    api_key=settings.openai_api_key,
+    timeout=60.0,
+)
+
+
+async def generate_response(
+    conversation_history: list[dict[str, str]]
+) -> str:
+    """Отправляет историю переписки в GPT и возвращает ответ."""
+
+    try:
+        response = await client.responses.create(
+            model=settings.openai_model,
+            instructions=(
+                "Ты полезный AI-ассистент в Telegram. "
+                "Отвечай на русском языке, если пользователь "
+                "не попросил использовать другой язык. "
+                "Учитывай предыдущие сообщения в диалоге. "
+                "Будь дружелюбным, понятным и информативным."
+            ),
+            input=conversation_history,
+        )
+
+        return response.output_text
+
+    except RateLimitError:
+        logging.exception("Ошибка лимита или баланса OpenAI")
+        raise
+
+    except APIConnectionError:
+        logging.exception("Не удалось подключиться к OpenAI")
+        raise
+
+    except APIStatusError:
+        logging.exception("OpenAI вернул ошибку API")
+        raise
+
+
+async def update_memory(
+    old_summary: str,
+    new_messages: list[dict[str, str | int]],
+) -> str:
+    """Обновляет долгосрочную память на основе новых сообщений."""
+
+    response = await client.responses.create(
+        model=settings.openai_model,
+        instructions=(
+            "Ты модуль долгосрочной памяти AI-ассистента. "
+            "Создай краткое, но информативное содержание переписки. "
+            "Сохраняй важные факты о пользователе, его проектах, "
+            "предпочтениях, целях и договорённостях. "
+            "Не добавляй выдуманную информацию. "
+            "Убирай повторы и устаревшие сведения. "
+            "Пиши на русском языке."
+        ),
+        input=[
+            {
+                "role": "user",
+                "content": (
+                    f"Существующая память:\n{old_summary or 'Пусто'}\n\n"
+                    f"Новые сообщения:\n{new_messages}\n\n"
+                    "Обнови долгосрочную память."
+                ),
+            }
+        ],
+    )
+
+    return response.output_text

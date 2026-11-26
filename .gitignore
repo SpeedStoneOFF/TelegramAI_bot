@@ -1,0 +1,17 @@
+# Секреты
+.env
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# База данных
+*.db
+*.sqlite3
+
+# PyCharm
+.idea/
+
+# Логи
+*.log
