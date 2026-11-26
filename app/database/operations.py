@@ -1,12 +1,16 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from datetime import datetime, timedelta, timezone
+
 from app.database.models import (
     User,
     Conversation,
     Message,
     ConversationMemory,
     Admin,
+    Subscription,
+    GiftSubscriptionLog,
 )
 
 
@@ -252,3 +256,220 @@ async def remove_admin(
 
     return True
 
+def get_utc_now() -> datetime:
+    """Возвращает текущее время в UTC."""
+    return datetime.now(timezone.utc)
+
+
+def normalize_datetime(value: datetime | None) -> datetime | None:
+    """Приводит дату из SQLite к UTC с часовым поясом."""
+    if value is None:
+        return None
+
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+
+    return value.astimezone(timezone.utc)
+
+
+async def get_or_create_subscription(
+    session: AsyncSession,
+    user_id: int,
+) -> Subscription:
+    """Находит подписку пользователя или создаёт запись."""
+
+    result = await session.execute(
+        select(Subscription).where(
+            Subscription.user_id == user_id
+        )
+    )
+
+    subscription = result.scalar_one_or_none()
+
+    if subscription is None:
+        subscription = Subscription(user_id=user_id)
+        session.add(subscription)
+        await session.flush()
+
+    return subscription
+
+
+async def has_subscription_access(
+    session: AsyncSession,
+    user_id: int,
+    telegram_id: int,
+    is_owner: bool = False,
+) -> bool:
+    """Проверяет наличие доступа к боту."""
+
+    if is_owner:
+        return True
+
+    if await is_additional_admin(session, telegram_id):
+        return True
+
+    result = await session.execute(
+        select(Subscription).where(
+            Subscription.user_id == user_id
+        )
+    )
+
+    subscription = result.scalar_one_or_none()
+
+    if subscription is None:
+        return False
+
+    if subscription.permanent_access:
+        return True
+
+    now = get_utc_now()
+
+    paid_until = normalize_datetime(subscription.paid_until)
+    gift_until = normalize_datetime(subscription.gift_until)
+
+    return (
+        (paid_until is not None and paid_until > now)
+        or
+        (gift_until is not None and gift_until > now)
+    )
+
+
+async def grant_gift_days(
+    session: AsyncSession,
+    user_id: int,
+    admin_telegram_id: int,
+    days: int,
+    reason: str,
+) -> None:
+    """Начисляет подарочные дни."""
+
+    if days <= 0:
+        raise ValueError("Количество дней должно быть больше нуля.")
+
+    subscription = await get_or_create_subscription(
+        session,
+        user_id,
+    )
+
+    now = get_utc_now()
+    gift_until = normalize_datetime(subscription.gift_until)
+
+    start_date = max(now, gift_until) if gift_until else now
+
+    subscription.gift_until = start_date + timedelta(days=days)
+
+    log = GiftSubscriptionLog(
+        user_id=user_id,
+        admin_telegram_id=admin_telegram_id,
+        action="grant",
+        days=days,
+        reason=reason,
+    )
+
+    session.add(log)
+    await session.flush()
+
+
+
+async def revoke_gift_days(
+    session: AsyncSession,
+    user_id: int,
+    admin_telegram_id: int,
+    days: int,
+    reason: str,
+) -> int:
+    """Снимает подарочные дни, не затрагивая оплаченную подписку."""
+
+    if days <= 0:
+        raise ValueError("Количество дней должно быть больше нуля.")
+
+    subscription = await get_or_create_subscription(
+        session,
+        user_id,
+    )
+
+    now = get_utc_now()
+    gift_until = normalize_datetime(subscription.gift_until)
+
+    if gift_until is None or gift_until <= now:
+        actual_days = 0
+        subscription.gift_until = now
+    else:
+        remaining = gift_until - now
+        actual_days = min(
+            days,
+            (remaining.total_seconds() + 86400 - 1) // 86400,
+        )
+        actual_days = int(actual_days)
+
+        subscription.gift_until = max(
+            now,
+            gift_until - timedelta(days=days),
+        )
+
+    if actual_days > 0:
+        log = GiftSubscriptionLog(
+            user_id=user_id,
+            admin_telegram_id=admin_telegram_id,
+            action="revoke",
+            days=actual_days,
+            reason=reason,
+        )
+
+        session.add(log)
+
+    await session.flush()
+
+    return actual_days
+
+
+async def get_user_by_telegram_id(
+    session: AsyncSession,
+    telegram_id: int,
+) -> User | None:
+    """Находит пользователя по Telegram ID."""
+
+    result = await session.execute(
+        select(User).where(User.telegram_id == telegram_id)
+    )
+
+    return result.scalar_one_or_none()
+
+async def get_subscription(
+    session: AsyncSession,
+    user_id: int,
+) -> Subscription | None:
+    result = await session.execute(
+        select(Subscription).where(
+            Subscription.user_id == user_id
+        )
+    )
+
+    return result.scalar_one_or_none()
+
+async def set_permanent_access(
+    session: AsyncSession,
+    user_id: int,
+    enabled: bool,
+) -> Subscription:
+    """Выдаёт или снимает отдельно установленный бессрочный доступ."""
+
+    subscription = await get_or_create_subscription(
+        session,
+        user_id,
+    )
+
+    subscription.permanent_access = enabled
+
+    await session.flush()
+
+    return subscription
+
+async def get_all_users(session: AsyncSession) -> list[User]:
+    """Возвращает всех зарегистрированных пользователей."""
+
+    result = await session.execute(
+        select(User).order_by(User.id)
+    )
+
+    return list(result.scalars().all())

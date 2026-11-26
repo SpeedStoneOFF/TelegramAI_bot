@@ -17,8 +17,10 @@ from app.database.operations import (
     get_conversation_memory,
     save_conversation_memory,
     get_new_messages_for_memory,
+    has_subscription_access,
 )
 from app.services.ai import generate_response, update_memory
+from app.config import settings
 
 
 router = Router()
@@ -97,6 +99,7 @@ async def process_message(message: Message):
         )
 
         # Получаем историю и долгосрочную память
+        # Получаем пользователя и проверяем доступ
         async with async_session() as session:
             async with session.begin():
                 user = await get_or_create_user(
@@ -105,22 +108,37 @@ async def process_message(message: Message):
                     username=message.from_user.username,
                 )
 
-                conversation = await get_or_create_conversation(
+                has_access = await has_subscription_access(
                     session,
                     user_id=user.id,
+                    telegram_id=message.from_user.id,
+                    is_owner=message.from_user.id == settings.admin_id,
                 )
 
-                conversation_id = conversation.id
+                if has_access:
+                    conversation = await get_or_create_conversation(
+                        session,
+                        user_id=user.id,
+                    )
 
-                summary, last_message_id = await get_conversation_memory(
-                    session,
-                    conversation_id,
-                )
+                    conversation_id = conversation.id
 
-                history = await get_conversation_history(
-                    session,
-                    conversation_id,
-                )
+                    summary, last_message_id = await get_conversation_memory(
+                        session,
+                        conversation_id,
+                    )
+
+                    history = await get_conversation_history(
+                        session,
+                        conversation_id,
+                    )
+
+        if not has_access:
+            await message.answer(
+                "У тебя пока нет активной подписки.\n\n"
+                "Чтобы пользоваться ботом, необходимо оформить подписку."
+            )
+            return
 
         # Добавляем долгосрочную память в контекст GPT
         if summary:
