@@ -1,6 +1,15 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -164,4 +173,88 @@ class GiftSubscriptionLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
         default=lambda: datetime.now(timezone.utc),
+    )
+
+
+class MassGiftOperation(Base):
+    __tablename__ = "mass_gift_operations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+    # Уникальный идентификатор массовой выдачи
+    operation_id: Mapped[str] = mapped_column(
+        String(36),
+        unique=True,
+        index=True,
+    )
+
+    admin_telegram_id: Mapped[int] = mapped_column(BigInteger)
+
+    days: Mapped[int] = mapped_column(Integer)
+
+    reason: Mapped[str] = mapped_column(Text)
+
+    # in_progress, completed, failed
+    status: Mapped[str] = mapped_column(
+        String(20),
+        default="in_progress",
+    )
+
+    total_users: Mapped[int] = mapped_column(Integer, default=0)
+
+    successful_users: Mapped[int] = mapped_column(Integer, default=0)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        nullable=True,
+    )
+
+
+class MassGiftRecipient(Base):
+    __tablename__ = "mass_gift_recipients"
+    __table_args__ = (
+        UniqueConstraint(
+            "operation_id",
+            "user_id",
+            name="uq_mass_gift_operation_user",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+    operation_id: Mapped[int] = mapped_column(
+        ForeignKey("mass_gift_operations.id", ondelete="CASCADE"),
+        index=True,
+    )
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id"),
+        index=True,
+    )
+
+    # pending, granted
+    status: Mapped[str] = mapped_column(
+        String(20),
+        default="pending",
+    )
+
+    # Отдельный статус уведомления
+    notification_sent: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+    granted_at: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        nullable=True,
     )

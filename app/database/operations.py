@@ -1,4 +1,4 @@
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from datetime import datetime, timedelta, timezone
@@ -11,7 +11,12 @@ from app.database.models import (
     Admin,
     Subscription,
     GiftSubscriptionLog,
+    MassGiftOperation,
+    MassGiftRecipient,
 )
+
+
+import uuid
 
 
 async def get_or_create_user(
@@ -473,3 +478,222 @@ async def get_all_users(session: AsyncSession) -> list[User]:
     )
 
     return list(result.scalars().all())
+
+
+async def create_mass_gift_operation(
+    session: AsyncSession,
+    admin_telegram_id: int,
+    days: int,
+    reason: str,
+    total_users: int,
+) -> MassGiftOperation:
+    """Создаёт новую массовую операцию и список получателей."""
+
+    operation = MassGiftOperation(
+        operation_id=str(uuid.uuid4()),
+        admin_telegram_id=admin_telegram_id,
+        days=days,
+        reason=reason,
+        total_users=total_users,
+        status="in_progress",
+    )
+
+    session.add(operation)
+    await session.flush()
+
+    result = await session.execute(
+        select(User.id).order_by(User.id)
+    )
+    user_ids = result.scalars().all()
+
+    for user_id in user_ids:
+        session.add(
+            MassGiftRecipient(
+                operation_id=operation.id,
+                user_id=user_id,
+                status="pending",
+            )
+        )
+
+    await session.flush()
+
+    return operation
+
+
+
+async def process_mass_gift_recipient(
+    session: AsyncSession,
+    recipient_id: int,
+    operation: MassGiftOperation,
+) -> bool:
+    # Атомарно забираем получателя в обработку.
+    result = await session.execute(
+        update(MassGiftRecipient)
+        .where(
+            MassGiftRecipient.id == recipient_id,
+            MassGiftRecipient.status == "pending",
+        )
+        .values(status="processing")
+    )
+
+    # Если запись уже обрабатывается или начислена — пропускаем.
+    if result.rowcount != 1:
+        return False
+
+    recipient = await session.get(MassGiftRecipient, recipient_id)
+
+    if recipient is None:
+        return False
+
+    await grant_gift_days(
+        session,
+        user_id=recipient.user_id,
+        admin_telegram_id=operation.admin_telegram_id,
+        days=operation.days,
+        reason=operation.reason,
+    )
+
+    recipient.status = "granted"
+    recipient.granted_at = get_utc_now()
+    operation.successful_users += 1
+
+    await session.flush()
+    return True
+
+async def get_pending_mass_gift_recipients(
+    session: AsyncSession,
+    operation_id: int,
+) -> list[MassGiftRecipient]:
+    """Возвращает получателей, которым ещё не начислены дни."""
+
+    result = await session.execute(
+        select(MassGiftRecipient)
+        .where(
+            MassGiftRecipient.operation_id == operation_id,
+            MassGiftRecipient.status == "pending",
+        )
+        .order_by(MassGiftRecipient.id)
+    )
+
+    return list(result.scalars().all())
+
+
+async def get_mass_gift_operation(
+    session: AsyncSession,
+    operation_id: str,
+) -> MassGiftOperation | None:
+    """Находит массовую операцию по её уникальному ID."""
+
+    result = await session.execute(
+        select(MassGiftOperation).where(
+            MassGiftOperation.operation_id == operation_id
+        )
+    )
+
+    return result.scalar_one_or_none()
+
+
+async def get_unfinished_mass_gift_operations(
+    session: AsyncSession,
+) -> list[MassGiftOperation]:
+    """Возвращает все незавершённые массовые операции."""
+
+    result = await session.execute(
+        select(MassGiftOperation)
+        .where(
+            MassGiftOperation.status == "in_progress"
+        )
+        .order_by(MassGiftOperation.id)
+    )
+
+    return list(result.scalars().all())
+
+
+
+async def complete_mass_gift_operation(
+    session: AsyncSession,
+    operation_id: int,
+) -> bool:
+    operation = await session.get(MassGiftOperation, operation_id)
+
+    if operation is None:
+        return False
+
+    result = await session.execute(
+        select(MassGiftRecipient.id)
+        .where(
+            MassGiftRecipient.operation_id == operation_id,
+            (
+                    (MassGiftRecipient.status != "granted")
+                    | (MassGiftRecipient.notification_sent == False)
+            ),
+        )
+        .limit(1)
+    )
+
+    # Если остался хотя бы один необработанный получатель,
+    # операцию пока нельзя завершать.
+    if result.scalar_one_or_none() is not None:
+        return False
+
+    operation.status = "completed"
+    operation.completed_at = get_utc_now()
+
+    await session.flush()
+    return True
+
+
+async def get_pending_mass_gift_notifications(
+    session: AsyncSession,
+    operation_id: int,
+) -> list[MassGiftRecipient]:
+    """Возвращает получателей, которым нужно отправить уведомление."""
+
+    result = await session.execute(
+        select(MassGiftRecipient)
+        .where(
+            MassGiftRecipient.operation_id == operation_id,
+            MassGiftRecipient.status == "granted",
+            MassGiftRecipient.notification_sent.is_(False),
+        )
+        .order_by(MassGiftRecipient.id)
+    )
+
+    return list(result.scalars().all())
+
+
+
+async def mark_mass_gift_notification_sent(
+    session: AsyncSession,
+    recipient_id: int,
+) -> bool:
+    """Отмечает успешную отправку уведомления."""
+
+    recipient = await session.get(
+        MassGiftRecipient,
+        recipient_id,
+    )
+
+    if recipient is None or recipient.status != "granted":
+        return False
+
+    recipient.notification_sent = True
+
+    await session.flush()
+
+    return True
+
+async def get_mass_gift_recipient_telegram_id(
+    session: AsyncSession,
+    recipient_id: int,
+) -> int | None:
+    result = await session.execute(
+        select(User.telegram_id)
+        .join(
+            MassGiftRecipient,
+            MassGiftRecipient.user_id == User.id,
+        )
+        .where(MassGiftRecipient.id == recipient_id)
+    )
+
+    return result.scalar_one_or_none()

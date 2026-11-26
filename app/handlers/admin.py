@@ -5,22 +5,36 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from app.config import settings
 from app.database import async_session
+
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.context import FSMContext
+
+import logging
+
 from app.database.operations import (
     is_additional_admin,
     get_admins,
     get_subscription,
     normalize_datetime,
     get_utc_now,
+    add_admin,
+    remove_admin,
+    get_user_by_telegram_id,
+    grant_gift_days,
+    revoke_gift_days,
+    set_permanent_access,
+    get_all_users,
+    create_mass_gift_operation,
+    get_mass_gift_operation,
+    get_pending_mass_gift_recipients,
+    process_mass_gift_recipient,
+    complete_mass_gift_operation,
+    get_pending_mass_gift_notifications,
+    mark_mass_gift_notification_sent,
+    get_unfinished_mass_gift_operations,
+    get_mass_gift_recipient_telegram_id,
 )
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.context import FSMContext
 
-from app.database.operations import add_admin, remove_admin
-from app.database.operations import get_user_by_telegram_id
-from app.database.operations import grant_gift_days
-from app.database.operations import revoke_gift_days
-from app.database.operations import set_permanent_access
-from app.database.operations import get_all_users
 from aiogram.exceptions import TelegramAPIError
 
 router = Router()
@@ -50,6 +64,140 @@ async def has_admin_access(telegram_id: int) -> bool:
     async with async_session() as session:
         return await is_additional_admin(session, telegram_id)
 
+async def run_mass_gift_operation(
+    bot,
+    operation_uuid: str,
+) -> dict | None:
+    async with async_session() as session:
+        operation = await get_mass_gift_operation(
+            session,
+            operation_uuid,
+        )
+
+        if operation is None:
+            return None
+
+        operation_id = operation.id
+
+    # Начисляем дни только тем, кому они ещё не начислены.
+    async with async_session() as session:
+        recipients = await get_pending_mass_gift_recipients(
+            session,
+            operation_id,
+        )
+        recipient_ids = [recipient.id for recipient in recipients]
+
+    for recipient_id in recipient_ids:
+        async with async_session() as session:
+            async with session.begin():
+                operation = await get_mass_gift_operation(
+                    session,
+                    operation_uuid,
+                )
+
+                if operation is None:
+                    return None
+
+                await process_mass_gift_recipient(
+                    session,
+                    recipient_id,
+                    operation,
+                )
+
+    # Отправляем уведомления о начислении.
+    delivered = 0
+    failed = 0
+
+    async with async_session() as session:
+        recipients = await get_pending_mass_gift_notifications(
+            session,
+            operation_id,
+        )
+        notification_ids = [recipient.id for recipient in recipients]
+
+    for recipient_id in notification_ids:
+        async with async_session() as session:
+            telegram_id = await get_mass_gift_recipient_telegram_id(
+                session,
+                recipient_id,
+            )
+
+        if telegram_id is None:
+            failed += 1
+            continue
+
+        try:
+            async with async_session() as session:
+                operation = await get_mass_gift_operation(
+                    session,
+                    operation_uuid,
+                )
+
+                if operation is None:
+                    return None
+
+                await bot.send_message(
+                    chat_id=telegram_id,
+                    text=(
+                        f"🎁 Тебе начислено {operation.days} "
+                        "подарочных дней!\n\n"
+                        f"Причина: {operation.reason}"
+                    ),
+                )
+
+            async with async_session() as session:
+                async with session.begin():
+                    await mark_mass_gift_notification_sent(
+                        session,
+                        recipient_id,
+                    )
+
+            delivered += 1
+
+        except TelegramAPIError:
+            failed += 1
+            logging.exception(
+                "Не удалось отправить уведомление получателю %s",
+                recipient_id,
+            )
+
+    # Проверяем, остались ли неотправленные уведомления.
+    async with async_session() as session:
+        pending_notifications = await get_pending_mass_gift_notifications(
+            session,
+            operation_id,
+        )
+
+    completed = False
+
+    if not pending_notifications:
+        async with async_session() as session:
+            async with session.begin():
+                completed = await complete_mass_gift_operation(
+                    session,
+                    operation_id,
+                )
+
+    async with async_session() as session:
+        operation = await get_mass_gift_operation(
+            session,
+            operation_uuid,
+        )
+
+        if operation is None:
+            return None
+
+        return {
+            "operation_id": operation.operation_id,
+            "total_users": operation.total_users,
+            "successful_users": operation.successful_users,
+            "completed": completed or operation.status == "completed",
+            "days": operation.days,
+            "reason": operation.reason,
+            "delivered": delivered,
+            "failed": failed,
+        }
+
 
 def get_admin_keyboard(is_owner: bool = False):
     keyboard = InlineKeyboardBuilder()
@@ -70,10 +218,10 @@ def get_admin_keyboard(is_owner: bool = False):
             callback_data="admin_remove",
         )
 
-        keyboard.button(
-            text="Управление подписками",
-            callback_data="admin_subscriptions",
-        )
+    keyboard.button(
+        text="Управление подписками",
+        callback_data="admin_subscriptions",
+    )
 
     keyboard.button(
         text="Закрыть",
@@ -368,7 +516,6 @@ async def mass_gift_confirm_handler(
         return
 
     data = await state.get_data()
-
     days = data.get("mass_gift_days")
     reason = data.get("mass_gift_reason")
 
@@ -380,65 +527,129 @@ async def mass_gift_confirm_handler(
         )
         return
 
-    await callback.answer("Начинаю массовую выдачу...")
-
+    await callback.answer("Создаю операцию...")
     await callback.message.edit_text(
-        "⏳ Выполняется массовая выдача подарочных дней..."
+        "⏳ Создаю массовую операцию и подготавливаю список пользователей..."
     )
 
-    await state.clear()
-
-    successful = 0
+    operation_uuid = None
 
     try:
+        # Создаём операцию и список получателей в одной транзакции.
         async with async_session() as session:
-            users = await get_all_users(session)
-            user_ids = [user.id for user in users]
-            telegram_ids = [user.telegram_id for user in users]
+            async with session.begin():
+                users = await get_all_users(session)
 
-        for user_id in user_ids:
-            async with async_session() as session:
-                async with session.begin():
-                    await grant_gift_days(
-                        session=session,
-                        user_id=user_id,
-                        admin_telegram_id=callback.from_user.id,
-                        days=days,
-                        reason=reason,
-                    )
-            successful += 1
+                operation = await create_mass_gift_operation(
+                    session=session,
+                    admin_telegram_id=callback.from_user.id,
+                    days=days,
+                    reason=reason,
+                    total_users=len(users),
+                )
+
+                operation_uuid = operation.operation_id
+
+        await state.clear()
+
+        # Запускаем сохранённую операцию.
+        result = await run_mass_gift_operation(
+            callback.bot,
+            operation_uuid,
+        )
+
+        if result is None:
+            await callback.message.answer(
+                f"❌ Не удалось получить результат операции.\n"
+                f"ID операции: {operation_uuid}"
+            )
+            return
+
+        status = (
+            "✅ Массовая выдача завершена!"
+            if result["completed"]
+            else "⚠️ Операция выполнена не полностью. "
+                 "Оставшиеся уведомления требуют повторной отправки."
+        )
+
+        await callback.message.answer(
+            f"{status}\n\n"
+            f"ID операции: {result['operation_id']}\n"
+            f"Начислено пользователей: {result['successful_users']}"
+            f" из {result['total_users']}\n"
+            f"Уведомлений доставлено: {result['delivered']}\n"
+            f"Не доставлено: {result['failed']}\n"
+            f"Начислено каждому: {result['days']} дн."
+        )
 
     except Exception:
-        await callback.message.answer(
-            "❌ Произошла ошибка при массовой выдаче. "
-            f"Успешно обработано пользователей: {successful}. "
-            "Проверь журнал ошибок."
+        logging.exception(
+            "Ошибка массовой операции %s",
+            operation_uuid,
         )
-        raise
 
-    delivered = 0
-    failed = 0
+        await callback.message.answer(
+            "❌ Произошла ошибка массовой выдачи.\n\n"
+            f"ID операции: {operation_uuid or 'не создан'}\n"
+            "Уже сохранённые начисления не должны повториться.\n\n"
+            "Для продолжения восстановления отправь команду:\n"
+            "/resume_mass_gifts"
+        )
 
-    for telegram_id in telegram_ids:
-        try:
-            await callback.bot.send_message(
-                chat_id=telegram_id,
-                text=(
-                    f"🎁 Тебе начислено {days} подарочных дней!\n\n"
-                    f"Причина: {reason}"
-                ),
-            )
-            delivered += 1
-        except TelegramAPIError:
-            failed += 1
+@router.message(Command("resume_mass_gifts"))
+async def resume_mass_gifts_handler(message: Message):
+    if message.from_user.id != settings.admin_id:
+        await message.answer(
+            "Только главный администратор может возобновлять массовые операции."
+        )
+        return
 
-    await callback.message.answer(
-        "✅ Массовая выдача завершена!\n\n"
-        f"Начислено пользователям: {successful}\n"
-        f"Уведомлений доставлено: {delivered}\n"
-        f"Не доставлено: {failed}\n"
-        f"Начислено каждому: {days} дн."
+    async with async_session() as session:
+        operations = await get_unfinished_mass_gift_operations(session)
+        operation_uuids = [op.operation_id for op in operations]
+
+    if not operation_uuids:
+        await message.answer("Незавершённых массовых операций нет.")
+        return
+
+    await message.answer(
+        f"Найдено незавершённых операций: {len(operation_uuids)}.\n"
+        "Начинаю восстановление..."
     )
+
+    for operation_uuid in operation_uuids:
+        try:
+            result = await run_mass_gift_operation(
+                message.bot,
+                operation_uuid,
+            )
+
+            if result is None:
+                await message.answer(
+                    f"❌ Не удалось восстановить операцию {operation_uuid}."
+                )
+                continue
+
+            status = "Завершена" if result["completed"] else "Осталась незавершённой"
+
+            await message.answer(
+                f"Операция: {result['operation_id']}\n"
+                f"Статус: {status}\n"
+                f"Начислено: {result['successful_users']} "
+                f"из {result['total_users']}\n"
+                f"Уведомлений доставлено: {result['delivered']}\n"
+                f"Не доставлено: {result['failed']}"
+            )
+
+        except Exception:
+            logging.exception(
+                "Ошибка восстановления массовой операции %s",
+                operation_uuid,
+            )
+            await message.answer(
+                f"❌ Ошибка при восстановлении операции {operation_uuid}. "
+                "Подробности записаны в журнал."
+            )
 
 @router.callback_query(F.data == "subscription_permanent_add")
 async def permanent_add_handler(
@@ -652,25 +863,18 @@ async def check_user_id_handler(
 
     await state.clear()
 
-    if subscription is None:
-        await message.answer(
-            f"Информация о подписке\n\n"
-            f"Telegram ID: {telegram_id}\n"
-            "Оплаченная подписка: отсутствует\n"
-            "Подарочная подписка: отсутствует\n"
-            "Бессрочный доступ: нет\n"
-            "Статус: нет доступа"
-        )
-        return
-
     now = get_utc_now()
 
-    paid_until = normalize_datetime(subscription.paid_until)
-    gift_until = normalize_datetime(subscription.gift_until)
+    paid_until = normalize_datetime(
+        subscription.paid_until if subscription else None
+    )
+    gift_until = normalize_datetime(
+        subscription.gift_until if subscription else None
+    )
 
     paid_active = paid_until is not None and paid_until > now
     gift_active = gift_until is not None and gift_until > now
-    permanent = subscription.permanent_access
+    permanent = subscription.permanent_access if subscription else False
 
     async with async_session() as session:
         is_admin = await is_additional_admin(session, telegram_id)
@@ -867,6 +1071,13 @@ async def gift_user_id_handler(
     message: Message,
     state: FSMContext,
 ):
+    if not await has_admin_access(message.from_user.id):
+        await state.clear()
+        await message.answer(
+            "У тебя больше нет доступа к управлению подписками."
+        )
+        return
+
     if message.text == "/cancel":
         await state.clear()
         await message.answer("Выдача подарочных дней отменена.")
@@ -901,6 +1112,13 @@ async def gift_days_handler(
     message: Message,
     state: FSMContext,
 ):
+    if not await has_admin_access(message.from_user.id):
+        await state.clear()
+        await message.answer(
+            "У тебя больше нет доступа к управлению подписками."
+        )
+        return
+
     if message.text == "/cancel":
         await state.clear()
         await message.answer("Выдача подарочных дней отменена.")
@@ -1074,6 +1292,11 @@ async def admin_add_finish(
     message: Message,
     state: FSMContext,
 ):
+    if message.from_user.id != settings.admin_id:
+        await state.clear()
+        await message.answer("Эта функция доступна только главному администратору.")
+        return
+
     if message.text == "/cancel":
         await state.clear()
         await message.answer("Выдача прав отменена.")
@@ -1150,6 +1373,11 @@ async def admin_remove_finish(
     message: Message,
     state: FSMContext,
 ):
+    if message.from_user.id != settings.admin_id:
+        await state.clear()
+        await message.answer("Эта функция доступна только главному администратору.")
+        return
+
     if message.text == "/cancel":
         await state.clear()
         await message.answer("Снятие прав отменено.")
