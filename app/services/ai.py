@@ -11,8 +11,10 @@ from app.config import settings
 
 client = AsyncOpenAI(
     api_key=settings.openai_api_key,
+    base_url="https://api.proxyapi.ru/v1",
     timeout=60.0,
 )
+
 
 
 async def generate_response(
