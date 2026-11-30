@@ -759,25 +759,88 @@ async def register_successful_payment(
 
     return True
 
+
 async def register_refunded_payment(
     session: AsyncSession,
     telegram_payment_charge_id: str,
 ) -> bool:
-    """Отмечает платёж как возвращённый."""
-
     result = await session.execute(
         select(Payment).where(
-            Payment.telegram_payment_charge_id
-            == telegram_payment_charge_id
+            Payment.telegram_payment_charge_id == telegram_payment_charge_id
         )
     )
-
     payment = result.scalar_one_or_none()
 
     if payment is None or payment.is_refunded:
         return False
 
+    now = normalize_datetime(get_utc_now())
+    period_start = normalize_datetime(payment.period_start)
+    period_end = normalize_datetime(payment.period_end)
+
     payment.is_refunded = True
     payment.refunded_at = get_utc_now()
+
+    # Старые платежи без сохранённых периодов нельзя пересчитать точно.
+    if period_start is None or period_end is None:
+        return True
+
+    # Определяем, сколько оплаченного времени ещё не использовано.
+    if now <= period_start:
+        unused_duration = period_end - period_start
+    elif now < period_end:
+        unused_duration = period_end - now
+    else:
+        unused_duration = None
+
+    if unused_duration is not None:
+        # Сдвигаем последующие оплаченные периоды назад.
+        result = await session.execute(
+            select(Payment).where(
+                Payment.user_id == payment.user_id,
+                Payment.is_refunded.is_(False),
+                Payment.period_start >= payment.period_end,
+            )
+        )
+
+        later_payments = result.scalars().all()
+
+        for later_payment in later_payments:
+            if later_payment.period_start is not None:
+                later_payment.period_start = (
+                    normalize_datetime(later_payment.period_start)
+                    - unused_duration
+                )
+
+            if later_payment.period_end is not None:
+                later_payment.period_end = (
+                    normalize_datetime(later_payment.period_end)
+                    - unused_duration
+                )
+
+    # Пересчитываем оплаченный срок по оставшимся платежам.
+    result = await session.execute(
+        select(Payment).where(
+            Payment.user_id == payment.user_id,
+            Payment.is_refunded.is_(False),
+            Payment.period_end.is_not(None),
+        )
+    )
+
+    active_payments = result.scalars().all()
+
+    subscription = await get_or_create_subscription(
+        session,
+        payment.user_id,
+    )
+
+    remaining_periods = [
+        normalize_datetime(item.period_end)
+        for item in active_payments
+    ]
+
+    subscription.paid_until = (
+        max(remaining_periods) if remaining_periods else now
+    )
 
     return True
