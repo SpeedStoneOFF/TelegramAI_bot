@@ -258,3 +258,55 @@ class MassGiftRecipient(Base):
         DateTime,
         nullable=True,
     )
+
+class Payment(Base):
+    __tablename__ = "payments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id"),
+        index=True,
+    )
+
+    # Уникальный идентификатор платежа Telegram
+    telegram_payment_charge_id: Mapped[str] = mapped_column(
+        String(255),
+        unique=True,
+    )
+
+    # Уникальная нагрузка счёта
+    invoice_payload: Mapped[str] = mapped_column(
+        String(255),
+        unique=True,
+    )
+
+    amount: Mapped[int] = mapped_column(Integer)
+    currency: Mapped[str] = mapped_column(String(10))
+
+    subscription_days: Mapped[int] = mapped_column(Integer)
+
+    period_start: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        nullable=True,
+    )
+
+    period_end: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        nullable=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    is_refunded: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False,
+    )
+
+    refunded_at: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        nullable=True,
+    )

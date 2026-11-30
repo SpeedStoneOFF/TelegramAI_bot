@@ -13,6 +13,7 @@ from app.database.models import (
     GiftSubscriptionLog,
     MassGiftOperation,
     MassGiftRecipient,
+    Payment,
 )
 
 
@@ -697,3 +698,86 @@ async def get_mass_gift_recipient_telegram_id(
     )
 
     return result.scalar_one_or_none()
+
+async def register_successful_payment(
+    session: AsyncSession,
+    user_id: int,
+    telegram_payment_charge_id: str,
+    invoice_payload: str,
+    amount: int,
+    currency: str,
+    subscription_days: int,
+) -> bool:
+    """Сохраняет платёж и начисляет оплаченные дни только один раз."""
+
+    existing_payment = await session.execute(
+        select(Payment).where(
+            (Payment.telegram_payment_charge_id == telegram_payment_charge_id)
+            | (Payment.invoice_payload == invoice_payload)
+        )
+    )
+
+    if existing_payment.scalar_one_or_none() is not None:
+        return False
+
+    payment = Payment(
+        user_id=user_id,
+        telegram_payment_charge_id=telegram_payment_charge_id,
+        invoice_payload=invoice_payload,
+        amount=amount,
+        currency=currency,
+        subscription_days=subscription_days,
+    )
+
+    session.add(payment)
+
+    subscription = await get_or_create_subscription(
+        session,
+        user_id,
+    )
+
+    now = get_utc_now()
+    paid_until = normalize_datetime(subscription.paid_until)
+    gift_until = normalize_datetime(subscription.gift_until)
+
+    start_date = now
+
+    if paid_until and paid_until > start_date:
+        start_date = paid_until
+
+    if gift_until and gift_until > start_date:
+        start_date = gift_until
+
+    end_date = start_date + timedelta(days=subscription_days)
+
+    payment.period_start = start_date
+    payment.period_end = end_date
+
+    subscription.paid_until = end_date
+
+    await session.flush()
+
+    return True
+
+async def register_refunded_payment(
+    session: AsyncSession,
+    telegram_payment_charge_id: str,
+) -> bool:
+    """Отмечает платёж как возвращённый."""
+
+    result = await session.execute(
+        select(Payment).where(
+            Payment.telegram_payment_charge_id
+            == telegram_payment_charge_id
+        )
+    )
+
+    payment = result.scalar_one_or_none()
+
+    if payment is None or payment.is_refunded:
+        return False
+
+    payment.is_refunded = True
+    payment.refunded_at = get_utc_now()
+
+    return True

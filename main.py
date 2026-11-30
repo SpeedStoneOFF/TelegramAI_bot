@@ -7,7 +7,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 from app.config import settings
 from app.database import create_db, close_db
-from app.handlers import start, chat, clear, admin
+from app.handlers import start, chat, clear, admin, payments
 
 
 async def main():
@@ -24,6 +24,7 @@ async def main():
         BotCommand(command="start", description="Запустить бота"),
         BotCommand(command="clear", description="Очистить контекст диалога"),
         BotCommand(command="admin", description="Панель администратора"),
+        BotCommand(command="buy", description="Купить подписку"),
     ])
 
     # Создаём диспетчер
@@ -33,6 +34,7 @@ async def main():
     dp.include_router(start.router)
     dp.include_router(clear.router)
     dp.include_router(admin.router)
+    dp.include_router(payments.router)
     dp.include_router(chat.router)
 
     # Создаём таблицы базы данных
