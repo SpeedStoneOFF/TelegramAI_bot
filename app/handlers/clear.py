@@ -7,6 +7,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy import delete, select
 
 from app.database import async_session
+from app.user_locks import acquire_user_lock
 from app.database.models import (
     User,
     Conversation,
@@ -43,34 +44,37 @@ async def clear_handler(message: Message):
 @router.callback_query(F.data == "clear_confirm")
 async def clear_confirm_handler(callback: CallbackQuery):
     try:
-        async with async_session() as session:
-            async with session.begin():
-                result = await session.execute(
-                    select(User).where(
-                        User.telegram_id == callback.from_user.id
-                    )
-                )
-                user = result.scalar_one_or_none()
-
-                if user is not None:
+        # Не даём очистке пересечься с обработкой нового сообщения
+        # того же пользователя.
+        async with acquire_user_lock(callback.from_user.id):
+            async with async_session() as session:
+                async with session.begin():
                     result = await session.execute(
-                        select(Conversation).where(
-                            Conversation.user_id == user.id
+                        select(User).where(
+                            User.telegram_id == callback.from_user.id
                         )
                     )
-                    conversation = result.scalars().first()
+                    user = result.scalar_one_or_none()
 
-                    if conversation is not None:
-                        await session.execute(
-                            delete(DBMessage).where(
-                                DBMessage.conversation_id == conversation.id
+                    if user is not None:
+                        result = await session.execute(
+                            select(Conversation).where(
+                                Conversation.user_id == user.id
                             )
                         )
-                        await session.execute(
-                            delete(ConversationMemory).where(
-                                ConversationMemory.conversation_id == conversation.id
+                        conversation = result.scalars().first()
+
+                        if conversation is not None:
+                            await session.execute(
+                                delete(DBMessage).where(
+                                    DBMessage.conversation_id == conversation.id
+                                )
                             )
-                        )
+                            await session.execute(
+                                delete(ConversationMemory).where(
+                                    ConversationMemory.conversation_id == conversation.id
+                                )
+                            )
 
         await callback.message.edit_text(
             "Контекст успешно очищен! Начинаем общение с чистого листа."
