@@ -1,7 +1,8 @@
 import asyncio
 import logging
 import time
-from collections import defaultdict, deque
+from collections import deque
+from contextlib import asynccontextmanager
 
 from aiogram import Router
 from aiogram.types import Message
@@ -25,30 +26,82 @@ from app.config import settings
 
 router = Router()
 
-user_locks: dict[int, asyncio.Lock] = {}
+# Для каждого пользователя хранится блокировка и число ожидающих/активных
+# обработчиков. Запись удаляется после завершения последнего обработчика.
+user_locks: dict[int, tuple[asyncio.Lock, int]] = {}
 
 # Ограничение частоты запросов
 REQUEST_LIMIT = 5
 REQUEST_WINDOW = 10
 MAX_MESSAGE_LENGTH = 10_000
 
-user_requests: dict[int, deque[float]] = defaultdict(deque)
+user_requests: dict[int, deque[float]] = {}
+_rate_limit_checks = 0
+
+
+@asynccontextmanager
+async def acquire_user_lock(user_id: int):
+    """Сериализует обработку сообщений и удаляет неиспользуемые блокировки."""
+    entry = user_locks.get(user_id)
+
+    if entry is None:
+        lock = asyncio.Lock()
+        users = 0
+    else:
+        lock, users = entry
+
+    # Между чтением и записью нет await: в рамках event loop это атомарно.
+    user_locks[user_id] = (lock, users + 1)
+    acquired = False
+
+    try:
+        await lock.acquire()
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            lock.release()
+
+        current = user_locks.get(user_id)
+        if current is not None and current[0] is lock:
+            remaining = current[1] - 1
+            if remaining <= 0 and not lock.locked():
+                user_locks.pop(user_id, None)
+            else:
+                user_locks[user_id] = (lock, remaining)
 
 
 def is_rate_limited(user_id: int) -> bool:
-    """Проверяет, не превысил ли пользователь лимит запросов."""
-    current_time = time.monotonic()
-    requests = user_requests[user_id]
+    """Проверяет лимит запросов и периодически удаляет устаревшие записи."""
+    global _rate_limit_checks
 
-    # Удаляем запросы старше 10 секунд
+    current_time = time.monotonic()
+    requests = user_requests.setdefault(user_id, deque())
+
     while requests and current_time - requests[0] >= REQUEST_WINDOW:
         requests.popleft()
 
-    if len(requests) >= REQUEST_LIMIT:
-        return True
+    limited = len(requests) >= REQUEST_LIMIT
 
-    requests.append(current_time)
-    return False
+    if not limited:
+        requests.append(current_time)
+
+    # Не сканируем весь словарь на каждый запрос. Раз в 256 проверок
+    # удаляем очереди, в которых больше не осталось актуальных запросов.
+    _rate_limit_checks += 1
+    if _rate_limit_checks >= 256:
+        _rate_limit_checks = 0
+        for tracked_user_id, tracked_requests in list(user_requests.items()):
+            while (
+                tracked_requests
+                and current_time - tracked_requests[0] >= REQUEST_WINDOW
+            ):
+                tracked_requests.popleft()
+
+            if not tracked_requests:
+                user_requests.pop(tracked_user_id, None)
+
+    return limited
 
 
 async def send_long_message(message: Message, text: str):
@@ -77,10 +130,7 @@ async def chat_handler(message: Message):
         )
         return
 
-    if user_id not in user_locks:
-        user_locks[user_id] = asyncio.Lock()
-
-    async with user_locks[user_id]:
+    async with acquire_user_lock(user_id):
         await process_message(message)
 
 
