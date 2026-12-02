@@ -175,8 +175,9 @@ async def get_new_messages_for_memory(
     session: AsyncSession,
     conversation_id: int,
     last_message_id: int,
+    limit: int = 20,
 ) -> list[dict]:
-    """Получает новые сообщения вместе с их ID."""
+    """Получает ограниченную пачку новых сообщений вместе с их ID."""
 
     result = await session.execute(
         select(Message)
@@ -185,6 +186,7 @@ async def get_new_messages_for_memory(
             Message.id > last_message_id,
         )
         .order_by(Message.id)
+        .limit(limit)
     )
 
     messages = result.scalars().all()
