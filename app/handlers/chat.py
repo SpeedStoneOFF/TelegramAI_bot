@@ -2,7 +2,6 @@ import asyncio
 import logging
 import time
 from collections import deque
-from contextlib import asynccontextmanager
 
 from aiogram import Router
 from aiogram.types import Message
@@ -22,13 +21,10 @@ from app.database.operations import (
 )
 from app.services.ai import generate_response, update_memory
 from app.config import settings
+from app.user_locks import acquire_user_lock
 
 
 router = Router()
-
-# Для каждого пользователя хранится блокировка и число ожидающих/активных
-# обработчиков. Запись удаляется после завершения последнего обработчика.
-user_locks: dict[int, tuple[asyncio.Lock, int]] = {}
 
 # Ограничение частоты запросов
 REQUEST_LIMIT = 5
@@ -37,38 +33,6 @@ MAX_MESSAGE_LENGTH = 10_000
 
 user_requests: dict[int, deque[float]] = {}
 _rate_limit_checks = 0
-
-
-@asynccontextmanager
-async def acquire_user_lock(user_id: int):
-    """Сериализует обработку сообщений и удаляет неиспользуемые блокировки."""
-    entry = user_locks.get(user_id)
-
-    if entry is None:
-        lock = asyncio.Lock()
-        users = 0
-    else:
-        lock, users = entry
-
-    # Между чтением и записью нет await: в рамках event loop это атомарно.
-    user_locks[user_id] = (lock, users + 1)
-    acquired = False
-
-    try:
-        await lock.acquire()
-        acquired = True
-        yield
-    finally:
-        if acquired:
-            lock.release()
-
-        current = user_locks.get(user_id)
-        if current is not None and current[0] is lock:
-            remaining = current[1] - 1
-            if remaining <= 0 and not lock.locked():
-                user_locks.pop(user_id, None)
-            else:
-                user_locks[user_id] = (lock, remaining)
 
 
 def is_rate_limited(user_id: int) -> bool:
