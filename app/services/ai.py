@@ -82,6 +82,16 @@ async def update_memory(
 ) -> str:
     """Обновляет долгосрочную память на основе новых сообщений."""
 
+    # Ограничиваем объём входных данных и самой сводки, чтобы память
+    # не разрасталась бесконтрольно и не создавала чрезмерные API-запросы.
+    memory_messages = [
+        {
+            "role": str(message.get("role", "user")),
+            "content": str(message.get("content", ""))[:2000],
+        }
+        for message in new_messages[:20]
+    ]
+
     response = await client.responses.create(
         model=settings.openai_model,
         instructions=(
@@ -93,18 +103,19 @@ async def update_memory(
             "предпочтениях, целях и договорённостях. "
             "Не добавляй выдуманную информацию. "
             "Убирай повторы и устаревшие сведения. "
+            "Сводка должна быть краткой и не превышать 4000 символов. "
             "Пиши на русском языке."
         ),
         input=[
             {
                 "role": "user",
                 "content": (
-                    f"Существующая память:\n{old_summary or 'Пусто'}\n\n"
-                    f"Новые сообщения:\n{new_messages}\n\n"
+                    f"Существующая память:\n{(old_summary or 'Пусто')[:4000]}\n\n"
+                    f"Новые сообщения:\n{memory_messages}\n\n"
                     "Обнови долгосрочную память."
                 ),
             }
         ],
     )
 
-    return response.output_text
+    return response.output_text.strip()[:4000]
