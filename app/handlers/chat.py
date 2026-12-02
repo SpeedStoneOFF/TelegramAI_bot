@@ -4,7 +4,7 @@ import time
 from collections import deque
 
 from aiogram import Router
-from aiogram.types import Message
+from aiogram.types import Message, MessageEntity
 from sqlalchemy.exc import SQLAlchemyError
 from openai import RateLimitError, APIConnectionError, APIStatusError
 
@@ -68,12 +68,46 @@ def is_rate_limited(user_id: int) -> bool:
     return limited
 
 
-async def send_long_message(message: Message, text: str):
-    """Отправляет длинный текст несколькими сообщениями."""
-    max_length = 4000
+def utf16_length(value: str) -> int:
+    """Возвращает длину строки в единицах UTF-16, как требует Telegram."""
+    return len(value.encode("utf-16-le")) // 2
 
-    for i in range(0, len(text), max_length):
-        await message.answer(text[i:i + max_length])
+
+async def send_long_message(
+    message: Message,
+    text: str,
+    citations: list[tuple[int, int, str]] | None = None,
+):
+    """Отправляет текст частями, сохраняя встроенные кликабельные цитаты."""
+    max_length = 3500
+    citations = citations or []
+    start = 0
+
+    while start < len(text):
+        end = min(start + max_length, len(text))
+
+        # Не разрезаем диапазон цитаты между двумя сообщениями.
+        for citation_start, citation_end, _ in citations:
+            if citation_start < end < citation_end and citation_start >= start:
+                end = citation_end
+
+        entities = []
+        for citation_start, citation_end, url in citations:
+            if start <= citation_start < citation_end <= end:
+                entities.append(
+                    MessageEntity(
+                        type="text_link",
+                        offset=utf16_length(text[start:citation_start]),
+                        length=utf16_length(text[citation_start:citation_end]),
+                        url=url,
+                    )
+                )
+
+        await message.answer(
+            text[start:end],
+            entities=entities or None,
+        )
+        start = end
 
 
 @router.message()
@@ -172,7 +206,7 @@ async def process_message(message: Message):
             "content": message.text,
         })
 
-        answer = await generate_response(history)
+        answer, citations = await generate_response(history)
 
         # Сохраняем переписку
         async with async_session() as session:
@@ -233,7 +267,7 @@ async def process_message(message: Message):
                 "Не удалось обновить долгосрочную память"
             )
 
-        await send_long_message(message, answer)
+        await send_long_message(message, answer, citations)
 
     except SQLAlchemyError:
         logging.exception("Ошибка при работе с базой данных")

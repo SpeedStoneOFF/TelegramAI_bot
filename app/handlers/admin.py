@@ -127,6 +127,7 @@ async def run_mass_gift_operation(
             continue
 
         try:
+            # Получаем данные уведомления и закрываем сессию до сетевого запроса.
             async with async_session() as session:
                 operation = await get_mass_gift_operation(
                     session,
@@ -136,14 +137,17 @@ async def run_mass_gift_operation(
                 if operation is None:
                     return None
 
-                await bot.send_message(
-                    chat_id=telegram_id,
-                    text=(
-                        f"🎁 Тебе начислено {operation.days} "
-                        "подарочных дней!\n\n"
-                        f"Причина: {operation.reason}"
-                    ),
-                )
+                gift_days = operation.days
+                gift_reason = operation.reason
+
+            await bot.send_message(
+                chat_id=telegram_id,
+                text=(
+                    f"🎁 Тебе начислено {gift_days} "
+                    "подарочных дней!\n\n"
+                    f"Причина: {gift_reason}"
+                ),
+            )
 
             async with async_session() as session:
                 async with session.begin():
