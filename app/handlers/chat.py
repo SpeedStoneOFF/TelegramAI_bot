@@ -212,6 +212,11 @@ async def process_message(message: Message):
                     new_messages,
                 )
 
+                # Не отмечаем сообщения обработанными, если модель вернула
+                # пустую сводку: при следующем запросе попробуем ещё раз.
+                if not new_summary.strip():
+                    raise ValueError("Модель вернула пустую долгосрочную память.")
+
                 new_last_message_id = new_messages[-1]["id"]
 
                 async with async_session() as session:
