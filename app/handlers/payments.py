@@ -1,4 +1,3 @@
-
 import logging
 import uuid
 
@@ -6,6 +5,8 @@ from aiogram import Router
 from aiogram.filters import Command
 from aiogram.types import Message, PreCheckoutQuery, LabeledPrice
 
+from app.billing_lock import billing_lock
+from app.config import settings
 from app.database import async_session
 from app.database.operations import (
     get_or_create_user,
@@ -37,6 +38,16 @@ async def buy_subscription_handler(message: Message):
             )
         ],
         provider_token="",
+    )
+
+
+@router.message(Command("paysupport"))
+async def pay_support_handler(message: Message):
+    contact = settings.support_contact
+    await message.answer(
+        f"По вопросам оплаты напиши: {contact}"
+        if contact
+        else "Контакт поддержки пока не указан. Попробуй позже."
     )
 
 
@@ -83,14 +94,18 @@ async def successful_payment_handler(message: Message):
         or payment_info.currency != "XTR"
         or payment_info.total_amount != SUBSCRIPTION_PRICE
     ):
-        logging.error("Получен платёж с некорректными данными.")
+        logging.error(
+            "Платёж с некорректными данными: user_id=%s charge_id=%s",
+            message.from_user.id,
+            payment_info.telegram_payment_charge_id,
+        )
         await message.answer(
-            "Не удалось проверить платёж. Обратись в поддержку."
+            "Не удалось проверить платёж. Напиши /paysupport."
         )
         return
 
     try:
-        async with async_session() as session:
+        async with billing_lock, async_session() as session:
             async with session.begin():
                 user = await get_or_create_user(
                     session,
@@ -122,18 +137,23 @@ async def successful_payment_handler(message: Message):
             )
 
     except Exception:
-        logging.exception("Ошибка обработки успешного платежа")
+        logging.exception(
+            "Ошибка обработки успешного платежа: user_id=%s charge_id=%s",
+            message.from_user.id,
+            payment_info.telegram_payment_charge_id,
+        )
         await message.answer(
             "Оплата получена, но возникла ошибка при начислении. "
-            "Обратись в поддержку."
+            "Напиши /paysupport."
         )
+
 
 @router.message(lambda message: message.refunded_payment is not None)
 async def refunded_payment_handler(message: Message):
     payment_info = message.refunded_payment
 
     try:
-        async with async_session() as session:
+        async with billing_lock, async_session() as session:
             async with session.begin():
                 registered = await register_refunded_payment(
                     session=session,
@@ -154,4 +174,7 @@ async def refunded_payment_handler(message: Message):
             )
 
     except Exception:
-        logging.exception("Ошибка обработки возврата платежа")
+        logging.exception(
+            "Ошибка обработки возврата: charge_id=%s",
+            payment_info.telegram_payment_charge_id,
+        )

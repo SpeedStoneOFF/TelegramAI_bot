@@ -1,9 +1,13 @@
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from datetime import datetime, timedelta, timezone
 
+from app import access_queue
 from app.database.models import (
+    AccessPeriod,
+    DailyUsage,
     User,
     Conversation,
     Message,
@@ -324,22 +328,63 @@ async def has_subscription_access(
 
     subscription = result.scalar_one_or_none()
 
-    if subscription is None:
-        return False
-
-    if subscription.permanent_access:
+    if subscription is not None and subscription.permanent_access:
         return True
 
     now = get_utc_now()
+    periods = await get_access_periods(session, user_id)
 
-    paid_until = normalize_datetime(subscription.paid_until)
-    gift_until = normalize_datetime(subscription.gift_until)
+    return any(period.ends_at > now for period in periods)
 
-    return (
-        (paid_until is not None and paid_until > now)
-        or
-        (gift_until is not None and gift_until > now)
+
+async def get_access_periods(
+    session: AsyncSession,
+    user_id: int,
+) -> list[AccessPeriod]:
+    """Ещё не закончившиеся периоды пользователя по порядку."""
+
+    result = await session.execute(
+        select(AccessPeriod)
+        .where(
+            AccessPeriod.user_id == user_id,
+            AccessPeriod.ends_at > get_utc_now(),
+        )
+        .order_by(AccessPeriod.starts_at, AccessPeriod.id)
     )
+    periods = list(result.scalars().all())
+
+    for period in periods:
+        # Добавляем часовой пояс, не помечая запись изменённой.
+        for field in ("starts_at", "ends_at"):
+            value = normalize_datetime(getattr(period, field))
+            set_committed_value(period, field, value)
+
+    return periods
+
+
+async def append_access_period(
+    session: AsyncSession,
+    user_id: int,
+    kind: str,
+    days: int,
+    payment_id: int | None = None,
+) -> None:
+    """Ставит новый период в конец очереди."""
+
+    now = get_utc_now()
+    periods = await get_access_periods(session, user_id)
+    start = access_queue.queue_end(periods, now)
+
+    session.add(
+        AccessPeriod(
+            user_id=user_id,
+            kind=kind,
+            payment_id=payment_id,
+            starts_at=start,
+            ends_at=start + timedelta(days=days),
+        )
+    )
+    await session.flush()
 
 
 async def grant_gift_days(
@@ -354,17 +399,7 @@ async def grant_gift_days(
     if days <= 0:
         raise ValueError("Количество дней должно быть больше нуля.")
 
-    subscription = await get_or_create_subscription(
-        session,
-        user_id,
-    )
-
-    now = get_utc_now()
-    gift_until = normalize_datetime(subscription.gift_until)
-
-    start_date = max(now, gift_until) if gift_until else now
-
-    subscription.gift_until = start_date + timedelta(days=days)
+    await append_access_period(session, user_id, access_queue.GIFT, days)
 
     log = GiftSubscriptionLog(
         user_id=user_id,
@@ -391,29 +426,12 @@ async def revoke_gift_days(
     if days <= 0:
         raise ValueError("Количество дней должно быть больше нуля.")
 
-    subscription = await get_or_create_subscription(
-        session,
-        user_id,
-    )
-
     now = get_utc_now()
-    gift_until = normalize_datetime(subscription.gift_until)
+    periods = await get_access_periods(session, user_id)
+    removed = access_queue.revoke_gift(periods, now, timedelta(days=days))
 
-    if gift_until is None or gift_until <= now:
-        actual_days = 0
-        subscription.gift_until = now
-    else:
-        remaining = gift_until - now
-        actual_days = min(
-            days,
-            (remaining.total_seconds() + 86400 - 1) // 86400,
-        )
-        actual_days = int(actual_days)
-
-        subscription.gift_until = max(
-            now,
-            gift_until - timedelta(days=days),
-        )
+    # Неполный день считается за день.
+    actual_days = -(-removed // timedelta(days=1))
 
     if actual_days > 0:
         log = GiftSubscriptionLog(
@@ -732,40 +750,80 @@ async def register_successful_payment(
     )
 
     session.add(payment)
-
-    subscription = await get_or_create_subscription(
-        session,
-        user_id,
-    )
-
-    now = get_utc_now()
-    paid_until = normalize_datetime(subscription.paid_until)
-    gift_until = normalize_datetime(subscription.gift_until)
-
-    start_date = now
-
-    if paid_until and paid_until > start_date:
-        start_date = paid_until
-
-    if gift_until and gift_until > start_date:
-        start_date = gift_until
-
-    end_date = start_date + timedelta(days=subscription_days)
-
-    payment.period_start = start_date
-    payment.period_end = end_date
-
-    subscription.paid_until = end_date
-
     await session.flush()
 
+    await append_access_period(
+        session,
+        user_id,
+        access_queue.PAID,
+        subscription_days,
+        payment_id=payment.id,
+    )
+
     return True
+
+
+async def get_user_payments(
+    session: AsyncSession,
+    user_id: int,
+    limit: int = 10,
+) -> list[Payment]:
+    """Последние невозвращённые платежи пользователя."""
+
+    result = await session.execute(
+        select(Payment)
+        .where(Payment.user_id == user_id, Payment.is_refunded.is_(False))
+        .order_by(Payment.id.desc())
+        .limit(limit)
+    )
+
+    return list(result.scalars().all())
+
+
+async def get_payment_with_telegram_id(
+    session: AsyncSession,
+    payment_id: int,
+) -> tuple[Payment, int] | None:
+    result = await session.execute(
+        select(Payment, User.telegram_id)
+        .join(User, User.id == Payment.user_id)
+        .where(Payment.id == payment_id)
+    )
+    row = result.first()
+
+    return (row[0], row[1]) if row else None
+
+
+async def get_payment_used_days(
+    session: AsyncSession,
+    payment: Payment,
+) -> int | None:
+    """Сколько дней платежа уже использовано (начатый день считается)."""
+
+    result = await session.execute(
+        select(AccessPeriod).where(AccessPeriod.payment_id == payment.id)
+    )
+    period = result.scalars().first()
+
+    if period is None:
+        old_end = normalize_datetime(payment.period_end)
+        if old_end is not None and old_end <= get_utc_now():
+            return payment.subscription_days
+        return None
+
+    used = min(get_utc_now(), normalize_datetime(period.ends_at)) - (
+        normalize_datetime(period.starts_at)
+    )
+
+    return max(0, -(-used // timedelta(days=1)))
 
 
 async def register_refunded_payment(
     session: AsyncSession,
     telegram_payment_charge_id: str,
 ) -> bool:
+    """Отмечает возврат, убирает остаток дней и сдвигает очередь."""
+
     result = await session.execute(
         select(Payment).where(
             Payment.telegram_payment_charge_id == telegram_payment_charge_id
@@ -776,73 +834,46 @@ async def register_refunded_payment(
     if payment is None or payment.is_refunded:
         return False
 
-    now = normalize_datetime(get_utc_now())
-    period_start = normalize_datetime(payment.period_start)
-    period_end = normalize_datetime(payment.period_end)
-
+    now = get_utc_now()
     payment.is_refunded = True
-    payment.refunded_at = get_utc_now()
+    payment.refunded_at = now
 
-    # Старые платежи без сохранённых периодов нельзя пересчитать точно.
-    if period_start is None or period_end is None:
-        return True
+    periods = await get_access_periods(session, payment.user_id)
 
-    # Определяем, сколько оплаченного времени ещё не использовано.
-    if now <= period_start:
-        unused_duration = period_end - period_start
-    elif now < period_end:
-        unused_duration = period_end - now
-    else:
-        unused_duration = None
+    for period in periods:
+        if period.payment_id == payment.id:
+            access_queue.cut(period, now, access_queue.remaining(period, now))
 
-    if unused_duration is not None:
-        # Сдвигаем последующие оплаченные периоды назад.
-        result = await session.execute(
-            select(Payment).where(
-                Payment.user_id == payment.user_id,
-                Payment.is_refunded.is_(False),
-                Payment.period_start >= payment.period_end,
-            )
-        )
-
-        later_payments = result.scalars().all()
-
-        for later_payment in later_payments:
-            if later_payment.period_start is not None:
-                later_payment.period_start = (
-                    normalize_datetime(later_payment.period_start)
-                    - unused_duration
-                )
-
-            if later_payment.period_end is not None:
-                later_payment.period_end = (
-                    normalize_datetime(later_payment.period_end)
-                    - unused_duration
-                )
-
-    # Пересчитываем оплаченный срок по оставшимся платежам.
-    result = await session.execute(
-        select(Payment).where(
-            Payment.user_id == payment.user_id,
-            Payment.is_refunded.is_(False),
-            Payment.period_end.is_not(None),
-        )
-    )
-
-    active_payments = result.scalars().all()
-
-    subscription = await get_or_create_subscription(
-        session,
-        payment.user_id,
-    )
-
-    remaining_periods = [
-        normalize_datetime(item.period_end)
-        for item in active_payments
-    ]
-
-    subscription.paid_until = (
-        max(remaining_periods) if remaining_periods else now
-    )
+    access_queue.repack(periods, now)
+    await session.flush()
 
     return True
+
+
+async def get_daily_requests(session: AsyncSession, user_id: int) -> int:
+    result = await session.execute(
+        select(DailyUsage.requests).where(
+            DailyUsage.user_id == user_id,
+            DailyUsage.day == get_utc_now().date().isoformat(),
+        )
+    )
+
+    return result.scalar_one_or_none() or 0
+
+
+async def add_daily_request(session: AsyncSession, user_id: int) -> None:
+    day = get_utc_now().date().isoformat()
+    result = await session.execute(
+        select(DailyUsage).where(
+            DailyUsage.user_id == user_id,
+            DailyUsage.day == day,
+        )
+    )
+    usage = result.scalar_one_or_none()
+
+    if usage is None:
+        session.add(DailyUsage(user_id=user_id, day=day, requests=1))
+    else:
+        usage.requests += 1
+
+    await session.flush()

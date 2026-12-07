@@ -310,3 +310,32 @@ class Payment(Base):
         DateTime,
         nullable=True,
     )
+
+class AccessPeriod(Base):
+    """Один период доступа в очереди пользователя."""
+
+    __tablename__ = "access_periods"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    # paid или gift
+    kind: Mapped[str] = mapped_column(String(10))
+    payment_id: Mapped[int | None] = mapped_column(
+        ForeignKey("payments.id"),
+        nullable=True,
+        index=True,
+    )
+    starts_at: Mapped[datetime] = mapped_column(DateTime)
+    ends_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class DailyUsage(Base):
+    __tablename__ = "daily_usage"
+    __table_args__ = (
+        UniqueConstraint("user_id", "day", name="uq_daily_usage_user_day"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    day: Mapped[str] = mapped_column(String(10))
+    requests: Mapped[int] = mapped_column(Integer, default=0)

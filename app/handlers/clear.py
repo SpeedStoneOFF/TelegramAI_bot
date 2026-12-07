@@ -43,6 +43,9 @@ async def clear_handler(message: Message):
 
 @router.callback_query(F.data == "clear_confirm")
 async def clear_confirm_handler(callback: CallbackQuery):
+    # Отвечаем сразу: ожидание блокировки может быть долгим.
+    await callback.answer()
+
     try:
         # Не даём очистке пересечься с обработкой нового сообщения
         # того же пользователя.
@@ -79,13 +82,11 @@ async def clear_confirm_handler(callback: CallbackQuery):
         await callback.message.edit_text(
             "Контекст успешно очищен! Начинаем общение с чистого листа."
         )
-        await callback.answer()
 
     except Exception:
         logging.exception("Ошибка при очистке контекста")
-        await callback.answer(
-            "Не удалось очистить историю. Попробуй позже.",
-            show_alert=True
+        await callback.message.answer(
+            "Не удалось очистить историю. Попробуй позже."
         )
 
 

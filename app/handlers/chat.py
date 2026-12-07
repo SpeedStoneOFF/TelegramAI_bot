@@ -3,7 +3,7 @@ import logging
 import time
 from collections import deque
 
-from aiogram import Router
+from aiogram import F, Router
 from aiogram.types import Message, MessageEntity
 from sqlalchemy.exc import SQLAlchemyError
 from openai import RateLimitError, APIConnectionError, APIStatusError
@@ -18,6 +18,9 @@ from app.database.operations import (
     save_conversation_memory,
     get_new_messages_for_memory,
     has_subscription_access,
+    is_additional_admin,
+    get_daily_requests,
+    add_daily_request,
 )
 from app.services.ai import generate_response, update_memory
 from app.config import settings
@@ -25,6 +28,8 @@ from app.user_locks import acquire_user_lock
 
 
 router = Router()
+# AI отвечает только в личных чатах.
+router.message.filter(F.chat.type == "private")
 
 # Ограничение частоты запросов
 REQUEST_LIMIT = 5
@@ -163,7 +168,21 @@ async def process_message(message: Message):
                     is_owner=message.from_user.id == settings.admin_id,
                 )
 
+                limit_reached = False
+                counts_towards_limit = False
+
                 if has_access:
+                    # Владелец и администраторы без дневного лимита.
+                    counts_towards_limit = not (
+                        message.from_user.id == settings.admin_id
+                        or await is_additional_admin(session, message.from_user.id)
+                    )
+                    limit_reached = counts_towards_limit and (
+                        await get_daily_requests(session, user.id)
+                        >= settings.daily_request_limit
+                    )
+                    user_db_id = user.id
+
                     conversation = await get_or_create_conversation(
                         session,
                         user_id=user.id,
@@ -188,6 +207,13 @@ async def process_message(message: Message):
             )
             return
 
+        if limit_reached:
+            await message.answer(
+                f"Дневной лимит ({settings.daily_request_limit} запросов) исчерпан. "
+                "Он обновится в 00:00 UTC."
+            )
+            return
+
         # Добавляем долгосрочную память в контекст GPT
         if summary:
             history.insert(0, {
@@ -208,6 +234,12 @@ async def process_message(message: Message):
 
         answer, citations = await generate_response(history)
 
+        if not answer.strip():
+            await message.answer(
+                "Не получилось сформировать ответ. Попробуй переформулировать."
+            )
+            return
+
         # Сохраняем переписку
         async with async_session() as session:
             async with session.begin():
@@ -224,6 +256,11 @@ async def process_message(message: Message):
                     "assistant",
                     answer,
                 )
+
+                if counts_towards_limit:
+                    await add_daily_request(session, user_db_id)
+
+        await send_long_message(message, answer, citations)
 
         # Пробуем обновить долгосрочную память
         try:
@@ -266,8 +303,6 @@ async def process_message(message: Message):
             logging.exception(
                 "Не удалось обновить долгосрочную память"
             )
-
-        await send_long_message(message, answer, citations)
 
     except SQLAlchemyError:
         logging.exception("Ошибка при работе с базой данных")

@@ -15,7 +15,7 @@ from app.database.operations import (
     is_additional_admin,
     get_admins,
     get_subscription,
-    normalize_datetime,
+    get_access_periods,
     get_utc_now,
     add_admin,
     remove_admin,
@@ -35,7 +35,17 @@ from app.database.operations import (
     get_mass_gift_recipient_telegram_id,
 )
 
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+)
+
+import asyncio
+
+from app import access_queue
+from app.billing_lock import billing_lock
 
 router = Router()
 
@@ -54,6 +64,7 @@ class AdminStates(StatesGroup):
     waiting_for_mass_gift_days = State()
     waiting_for_mass_gift_reason = State()
     waiting_for_mass_gift_confirmation = State()
+    waiting_for_refund_user_id = State()
 
 async def has_admin_access(telegram_id: int) -> bool:
     """Проверяет, является ли пользователь владельцем или администратором."""
@@ -64,7 +75,41 @@ async def has_admin_access(telegram_id: int) -> bool:
     async with async_session() as session:
         return await is_additional_admin(session, telegram_id)
 
+@router.message(Command("cancel"))
+async def cancel_handler(message: Message, state: FSMContext):
+    if await state.get_state() is None:
+        await message.answer("Отменять нечего.")
+        return
+
+    await state.clear()
+    await message.answer("Действие отменено.")
+
+
+# Не даём запускать одну и ту же массовую операцию дважды одновременно.
+mass_gift_lock = asyncio.Lock()
+
+
 async def run_mass_gift_operation(
+    bot,
+    operation_uuid: str,
+) -> dict | None:
+    async with mass_gift_lock:
+        return await _run_mass_gift_operation(bot, operation_uuid)
+
+
+async def send_with_retry(bot, chat_id: int, text: str) -> None:
+    """Отправляет сообщение, выжидая при ограничении частоты Telegram."""
+    for _ in range(3):
+        try:
+            await bot.send_message(chat_id=chat_id, text=text)
+            return
+        except TelegramRetryAfter as error:
+            await asyncio.sleep(error.retry_after)
+
+    await bot.send_message(chat_id=chat_id, text=text)
+
+
+async def _run_mass_gift_operation(
     bot,
     operation_uuid: str,
 ) -> dict | None:
@@ -88,7 +133,7 @@ async def run_mass_gift_operation(
         recipient_ids = [recipient.id for recipient in recipients]
 
     for recipient_id in recipient_ids:
-        async with async_session() as session:
+        async with billing_lock, async_session() as session:
             async with session.begin():
                 operation = await get_mass_gift_operation(
                     session,
@@ -140,13 +185,12 @@ async def run_mass_gift_operation(
                 gift_days = operation.days
                 gift_reason = operation.reason
 
-            await bot.send_message(
-                chat_id=telegram_id,
-                text=(
-                    f"🎁 Тебе начислено {gift_days} "
-                    "подарочных дней!\n\n"
-                    f"Причина: {gift_reason}"
-                ),
+            await send_with_retry(
+                bot,
+                telegram_id,
+                f"🎁 Тебе начислено {gift_days} "
+                "подарочных дней!\n\n"
+                f"Причина: {gift_reason}",
             )
 
             async with async_session() as session:
@@ -157,6 +201,13 @@ async def run_mass_gift_operation(
                     )
 
             delivered += 1
+
+        except (TelegramForbiddenError, TelegramBadRequest):
+            # Бот заблокирован или чат недоступен: повторять бесполезно.
+            failed += 1
+            async with async_session() as session:
+                async with session.begin():
+                    await mark_mass_gift_notification_sent(session, recipient_id)
 
         except TelegramAPIError:
             failed += 1
@@ -291,6 +342,11 @@ async def admin_subscriptions_handler(callback: CallbackQuery):
             callback_data="subscription_gift_mass",
         )
 
+        keyboard.button(
+            text="Возврат платежа",
+            callback_data="refund_start",
+        )
+
     keyboard.button(
         text="Назад",
         callback_data="admin_back",
@@ -389,7 +445,7 @@ async def mass_gift_handler(
 
     await callback.answer()
 
-@router.message(AdminStates.waiting_for_mass_gift_days)
+@router.message(AdminStates.waiting_for_mass_gift_days, F.text, ~F.text.startswith("/"))
 async def mass_gift_days_handler(
     message: Message,
     state: FSMContext,
@@ -399,11 +455,6 @@ async def mass_gift_days_handler(
         await message.answer(
             "Только главный администратор может выполнять массовую выдачу."
         )
-        return
-
-    if message.text == "/cancel":
-        await state.clear()
-        await message.answer("Массовая выдача отменена.")
         return
 
     if not message.text or not message.text.isdigit():
@@ -424,7 +475,7 @@ async def mass_gift_days_handler(
         "Теперь укажи причину массовой выдачи."
     )
 
-@router.message(AdminStates.waiting_for_mass_gift_reason)
+@router.message(AdminStates.waiting_for_mass_gift_reason, F.text, ~F.text.startswith("/"))
 async def mass_gift_reason_handler(
     message: Message,
     state: FSMContext,
@@ -434,11 +485,6 @@ async def mass_gift_reason_handler(
         await message.answer(
             "Только главный администратор может выполнять массовую выдачу."
         )
-        return
-
-    if message.text == "/cancel":
-        await state.clear()
-        await message.answer("Массовая выдача отменена.")
         return
 
     reason = (message.text or "").strip()
@@ -703,7 +749,7 @@ async def permanent_remove_handler(
 
     await callback.answer()
 
-@router.message(AdminStates.waiting_for_permanent_remove_user_id)
+@router.message(AdminStates.waiting_for_permanent_remove_user_id, F.text, ~F.text.startswith("/"))
 async def permanent_remove_user_id_handler(
     message: Message,
     state: FSMContext,
@@ -713,11 +759,6 @@ async def permanent_remove_user_id_handler(
         await message.answer(
             "Только главный администратор может выполнять это действие."
         )
-        return
-
-    if message.text == "/cancel":
-        await state.clear()
-        await message.answer("Снятие бессрочного доступа отменено.")
         return
 
     if not message.text or not message.text.isdigit():
@@ -732,7 +773,8 @@ async def permanent_remove_user_id_handler(
 
             if user is None:
                 await message.answer(
-                    "Пользователь не найден. Убедись, что он хотя бы раз запускал бота."
+                    "Пользователь не найден. Возможно, он ещё не запускал бота."
+                    "\nВведи другой ID или отправь /cancel."
                 )
                 return
 
@@ -770,7 +812,7 @@ async def permanent_remove_user_id_handler(
         )
 
 
-@router.message(AdminStates.waiting_for_permanent_add_user_id)
+@router.message(AdminStates.waiting_for_permanent_add_user_id, F.text, ~F.text.startswith("/"))
 async def permanent_add_user_id_handler(
     message: Message,
     state: FSMContext,
@@ -780,11 +822,6 @@ async def permanent_add_user_id_handler(
         await message.answer(
             "Только главный администратор может выполнять это действие."
         )
-        return
-
-    if message.text == "/cancel":
-        await state.clear()
-        await message.answer("Выдача бессрочного доступа отменена.")
         return
 
     if not message.text or not message.text.isdigit():
@@ -799,7 +836,8 @@ async def permanent_add_user_id_handler(
 
             if user is None:
                 await message.answer(
-                    "Пользователь не найден. Убедись, что он хотя бы раз запускал бота."
+                    "Пользователь не найден. Возможно, он ещё не запускал бота."
+                    "\nВведи другой ID или отправь /cancel."
                 )
                 return
 
@@ -833,7 +871,7 @@ async def permanent_add_user_id_handler(
         )
 
 
-@router.message(AdminStates.waiting_for_check_user_id)
+@router.message(AdminStates.waiting_for_check_user_id, F.text, ~F.text.startswith("/"))
 async def check_user_id_handler(
     message: Message,
     state: FSMContext,
@@ -841,11 +879,6 @@ async def check_user_id_handler(
     if not await has_admin_access(message.from_user.id):
         await state.clear()
         await message.answer("У тебя больше нет доступа к управлению подписками.")
-        return
-
-    if message.text == "/cancel":
-        await state.clear()
-        await message.answer("Проверка подписки отменена.")
         return
 
     if not message.text or not message.text.isdigit():
@@ -860,44 +893,32 @@ async def check_user_id_handler(
         if user is None:
             await message.answer(
                 "Пользователь не найден. Возможно, он ещё не запускал бота."
+                "\nВведи другой ID или отправь /cancel."
             )
             return
 
         subscription = await get_subscription(session, user.id)
+        periods = await get_access_periods(session, user.id)
+        is_admin = await is_additional_admin(session, telegram_id)
 
     await state.clear()
 
     now = get_utc_now()
-
-    paid_until = normalize_datetime(
-        subscription.paid_until if subscription else None
-    )
-    gift_until = normalize_datetime(
-        subscription.gift_until if subscription else None
-    )
-
-    paid_active = paid_until is not None and paid_until > now
-    gift_active = gift_until is not None and gift_until > now
     permanent = subscription.permanent_access if subscription else False
-
-    async with async_session() as session:
-        is_admin = await is_additional_admin(session, telegram_id)
-
     is_owner = telegram_id == settings.admin_id
 
-    if is_owner or is_admin or permanent or paid_active or gift_active:
+    if is_owner or is_admin or permanent or periods:
         access_status = "✅ Активен"
     else:
         access_status = "❌ Неактивен"
 
-    paid_text = (
-        paid_until.strftime("%d.%m.%Y %H:%M UTC")
-        if paid_until else "Отсутствует"
-    )
+    def days_text(kind: str) -> str:
+        left = access_queue.total_remaining(periods, now, kind)
+        return f"{left.total_seconds() / 86400:.1f} дн."
 
-    gift_text = (
-        gift_until.strftime("%d.%m.%Y %H:%M UTC")
-        if gift_until else "Отсутствует"
+    until_text = (
+        access_queue.queue_end(periods, now).strftime("%d.%m.%Y %H:%M UTC")
+        if periods else "Нет"
     )
 
     if is_owner:
@@ -910,14 +931,15 @@ async def check_user_id_handler(
     await message.answer(
         f"📋 Информация о подписке\n\n"
         f"Telegram ID: {telegram_id}\n\n"
-        f"Оплачена до: {paid_text}\n"
-        f"Подарочная до: {gift_text}\n"
+        f"Осталось оплаченных: {days_text(access_queue.PAID)}\n"
+        f"Осталось подарочных: {days_text(access_queue.GIFT)}\n"
+        f"Дни закончатся: {until_text}\n"
         f"Бессрочный доступ: {permanent_text}\n\n"
         f"Статус доступа: {access_status}"
     )
 
 
-@router.message(AdminStates.waiting_for_revoke_user_id)
+@router.message(AdminStates.waiting_for_revoke_user_id, F.text, ~F.text.startswith("/"))
 async def revoke_user_id_handler(
     message: Message,
     state: FSMContext,
@@ -925,11 +947,6 @@ async def revoke_user_id_handler(
     if not await has_admin_access(message.from_user.id):
         await state.clear()
         await message.answer("У тебя больше нет доступа к управлению подписками.")
-        return
-
-    if message.text == "/cancel":
-        await state.clear()
-        await message.answer("Снятие подарочных дней отменено.")
         return
 
     if not message.text or not message.text.isdigit():
@@ -943,8 +960,8 @@ async def revoke_user_id_handler(
 
     if user is None:
         await message.answer(
-            "Пользователь с таким Telegram ID не найден.\n"
-            "Убедись, что он хотя бы раз запускал бота."
+            "Пользователь не найден. Возможно, он ещё не запускал бота."
+            "\nВведи другой ID или отправь /cancel."
         )
         return
 
@@ -956,7 +973,7 @@ async def revoke_user_id_handler(
         "Теперь введи количество подарочных дней, которые нужно снять."
     )
 
-@router.message(AdminStates.waiting_for_revoke_days)
+@router.message(AdminStates.waiting_for_revoke_days, F.text, ~F.text.startswith("/"))
 async def revoke_days_handler(
     message: Message,
     state: FSMContext,
@@ -964,11 +981,6 @@ async def revoke_days_handler(
     if not await has_admin_access(message.from_user.id):
         await state.clear()
         await message.answer("У тебя больше нет доступа к управлению подписками.")
-        return
-
-    if message.text == "/cancel":
-        await state.clear()
-        await message.answer("Снятие подарочных дней отменено.")
         return
 
     if not message.text or not message.text.isdigit():
@@ -989,7 +1001,7 @@ async def revoke_days_handler(
         "Теперь укажи причину снятия подарочных дней."
     )
 
-@router.message(AdminStates.waiting_for_revoke_reason)
+@router.message(AdminStates.waiting_for_revoke_reason, F.text, ~F.text.startswith("/"))
 async def revoke_reason_handler(
     message: Message,
     state: FSMContext,
@@ -997,11 +1009,6 @@ async def revoke_reason_handler(
     if not await has_admin_access(message.from_user.id):
         await state.clear()
         await message.answer("У тебя больше нет доступа к управлению подписками.")
-        return
-
-    if message.text == "/cancel":
-        await state.clear()
-        await message.answer("Снятие подарочных дней отменено.")
         return
 
     reason = (message.text or "").strip()
@@ -1019,7 +1026,7 @@ async def revoke_reason_handler(
     telegram_id = data["revoke_user_id"]
     days = data["revoke_days"]
 
-    async with async_session() as session:
+    async with billing_lock, async_session() as session:
         async with session.begin():
             user = await get_user_by_telegram_id(session, telegram_id)
 
@@ -1070,7 +1077,7 @@ async def revoke_reason_handler(
             "Не удалось доставить уведомление, но операция сохранена."
         )
 
-@router.message(AdminStates.waiting_for_gift_user_id)
+@router.message(AdminStates.waiting_for_gift_user_id, F.text, ~F.text.startswith("/"))
 async def gift_user_id_handler(
     message: Message,
     state: FSMContext,
@@ -1080,11 +1087,6 @@ async def gift_user_id_handler(
         await message.answer(
             "У тебя больше нет доступа к управлению подписками."
         )
-        return
-
-    if message.text == "/cancel":
-        await state.clear()
-        await message.answer("Выдача подарочных дней отменена.")
         return
 
     if not message.text or not message.text.isdigit():
@@ -1098,8 +1100,8 @@ async def gift_user_id_handler(
 
     if user is None:
         await message.answer(
-            "Пользователь с таким Telegram ID не найден.\n"
-            "Убедись, что он хотя бы раз запускал бота."
+            "Пользователь не найден. Возможно, он ещё не запускал бота."
+            "\nВведи другой ID или отправь /cancel."
         )
         return
 
@@ -1111,7 +1113,7 @@ async def gift_user_id_handler(
         "Теперь введи количество подарочных дней."
     )
 
-@router.message(AdminStates.waiting_for_gift_days)
+@router.message(AdminStates.waiting_for_gift_days, F.text, ~F.text.startswith("/"))
 async def gift_days_handler(
     message: Message,
     state: FSMContext,
@@ -1121,11 +1123,6 @@ async def gift_days_handler(
         await message.answer(
             "У тебя больше нет доступа к управлению подписками."
         )
-        return
-
-    if message.text == "/cancel":
-        await state.clear()
-        await message.answer("Выдача подарочных дней отменена.")
         return
 
     if not message.text or not message.text.isdigit():
@@ -1146,7 +1143,7 @@ async def gift_days_handler(
         "Теперь укажи причину выдачи подарочной подписки."
     )
 
-@router.message(AdminStates.waiting_for_gift_reason)
+@router.message(AdminStates.waiting_for_gift_reason, F.text, ~F.text.startswith("/"))
 async def gift_reason_handler(
     message: Message,
     state: FSMContext,
@@ -1154,11 +1151,6 @@ async def gift_reason_handler(
     if not await has_admin_access(message.from_user.id):
         await state.clear()
         await message.answer("У тебя больше нет доступа к управлению подписками.")
-        return
-
-    if message.text == "/cancel":
-        await state.clear()
-        await message.answer("Выдача подарочных дней отменена.")
         return
 
     reason = (message.text or "").strip()
@@ -1176,7 +1168,7 @@ async def gift_reason_handler(
     telegram_id = data["gift_user_id"]
     days = data["gift_days"]
 
-    async with async_session() as session:
+    async with billing_lock, async_session() as session:
         async with session.begin():
             user = await get_user_by_telegram_id(session, telegram_id)
 
@@ -1291,7 +1283,7 @@ async def admin_add_start(
     await callback.answer()
 
 
-@router.message(AdminStates.waiting_for_admin_id)
+@router.message(AdminStates.waiting_for_admin_id, F.text, ~F.text.startswith("/"))
 async def admin_add_finish(
     message: Message,
     state: FSMContext,
@@ -1299,11 +1291,6 @@ async def admin_add_finish(
     if message.from_user.id != settings.admin_id:
         await state.clear()
         await message.answer("Эта функция доступна только главному администратору.")
-        return
-
-    if message.text == "/cancel":
-        await state.clear()
-        await message.answer("Выдача прав отменена.")
         return
 
     if not message.text or not message.text.isdigit():
@@ -1372,7 +1359,7 @@ async def admin_remove_start(
     await callback.answer()
 
 
-@router.message(AdminStates.waiting_for_remove_admin_id)
+@router.message(AdminStates.waiting_for_remove_admin_id, F.text, ~F.text.startswith("/"))
 async def admin_remove_finish(
     message: Message,
     state: FSMContext,
@@ -1380,11 +1367,6 @@ async def admin_remove_finish(
     if message.from_user.id != settings.admin_id:
         await state.clear()
         await message.answer("Эта функция доступна только главному администратору.")
-        return
-
-    if message.text == "/cancel":
-        await state.clear()
-        await message.answer("Снятие прав отменено.")
         return
 
     if not message.text or not message.text.isdigit():

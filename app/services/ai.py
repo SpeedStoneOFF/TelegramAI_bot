@@ -8,10 +8,11 @@ from openai import (
 )
 
 from app.config import settings
+from app.formatting import strip_markdown
 
 client = AsyncOpenAI(
     api_key=settings.openai_api_key,
-    base_url="https://api.proxyapi.ru/v1",
+    base_url=settings.openai_base_url,
     timeout=60.0,
 )
 
@@ -40,6 +41,7 @@ async def generate_response(
                 "или требующие проверки сведения, а также когда пользователь "
                 "прямо просит найти информацию. Не используй поиск для обычных "
                 "объяснений, перевода и творческих задач, если он не нужен. "
+                "Пиши обычным текстом без Markdown-разметки (без ** и #). "
                 "Отвечай естественно и связно. Не добавляй отдельный раздел "
                 "«Источники» и не перечисляй все просмотренные сайты без просьбы. "
                 "Оставляй встроенные цитаты веб-источников рядом с теми фактами, "
@@ -104,8 +106,7 @@ async def generate_response(
                 f"• {title}: {url}" for title, url in sources
             )
 
-        citations.sort(key=lambda item: item[0])
-        return answer, citations
+        return strip_markdown(answer, citations)
 
     except RateLimitError:
         logging.exception("Ошибка лимита или баланса OpenAI")

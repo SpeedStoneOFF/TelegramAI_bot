@@ -1,3 +1,6 @@
+import logging
+import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy.ext.asyncio import (
@@ -5,8 +8,9 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy import text
-from app.database.models import Base
+from sqlalchemy import select, text
+from app import access_queue
+from app.database.models import AccessPeriod, Base, Payment, Subscription
 
 
 # Путь к файлу базы данных
@@ -33,6 +37,8 @@ async_session = async_sessionmaker(
 
 # Создание таблиц базы данных
 async def create_db():
+    backup_before_migration()
+
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
 
@@ -74,6 +80,77 @@ async def create_db():
                     "ADD COLUMN period_end DATETIME"
                 )
             )
+
+
+    await migrate_to_access_queue()
+
+
+def backup_before_migration() -> None:
+    """Копирует базу старой схемы перед переносом сроков."""
+    if not DATABASE_PATH.exists():
+        return
+
+    backup_path = DATABASE_PATH.with_name("bot_database.backup-v0.db")
+    source = sqlite3.connect(DATABASE_PATH)
+
+    try:
+        version = source.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0 and not backup_path.exists():
+            target = sqlite3.connect(backup_path)
+            try:
+                source.backup(target)
+            finally:
+                target.close()
+            logging.info("Резервная копия базы: %s", backup_path)
+    finally:
+        source.close()
+
+
+def _utc(value):
+    if value is None or value.tzinfo is not None:
+        return value
+    return value.replace(tzinfo=timezone.utc)
+
+
+async def migrate_to_access_queue() -> None:
+    """Один раз переносит paid_until / gift_until в очередь периодов."""
+    async with async_session() as session:
+        async with session.begin():
+            version = (await session.execute(text("PRAGMA user_version"))).scalar()
+            if version >= 1:
+                return
+
+            now = datetime.now(timezone.utc)
+            subscriptions = (await session.execute(select(Subscription))).scalars().all()
+
+            for subscription in subscriptions:
+                payments = (await session.execute(
+                    select(Payment).where(
+                        Payment.user_id == subscription.user_id,
+                        Payment.is_refunded.is_(False),
+                        Payment.period_start.is_not(None),
+                        Payment.period_end.is_not(None),
+                    )
+                )).scalars().all()
+
+                queue = access_queue.legacy_queue(
+                    now,
+                    _utc(subscription.paid_until),
+                    _utc(subscription.gift_until),
+                    [(p.id, _utc(p.period_start), _utc(p.period_end)) for p in payments],
+                )
+
+                for kind, payment_id, starts_at, ends_at in queue:
+                    session.add(AccessPeriod(
+                        user_id=subscription.user_id,
+                        kind=kind,
+                        payment_id=payment_id,
+                        starts_at=starts_at,
+                        ends_at=ends_at,
+                    ))
+
+            await session.flush()
+            await session.execute(text("PRAGMA user_version = 1"))
 
 
 # Закрытие подключения
