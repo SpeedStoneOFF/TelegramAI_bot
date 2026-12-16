@@ -2,7 +2,6 @@
 import logging
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -15,7 +14,11 @@ from app.database.operations import (
     get_payment_with_telegram_id,
     get_user_by_telegram_id,
     get_user_payments,
-    register_refunded_payment,
+    mark_refund_pending,
+)
+from app.services.payment_recovery import (
+    complete_refund_with_telegram,
+    deliver_refund_notification,
 )
 from app.handlers.admin import AdminStates
 
@@ -131,58 +134,54 @@ async def refund_cancel(callback: CallbackQuery):
 @router.callback_query(F.data.startswith("refund_do:"))
 async def refund_do(callback: CallbackQuery):
     payment_id = int(callback.data.split(":")[1])
-    await callback.answer("Выполняю возврат...")
+    await callback.answer("Подготавливаю возврат...")
 
-    async with billing_lock:
-        async with async_session() as session:
-            found = await get_payment_with_telegram_id(session, payment_id)
+    async with async_session() as session:
+        found = await get_payment_with_telegram_id(session, payment_id)
 
-        if found is None or found[0].is_refunded:
-            await callback.message.answer("Платёж не найден или уже возвращён.")
-            return
+    if found is None or found[0].is_refunded:
+        await callback.message.answer("Платёж не найден или уже возвращён.")
+        return
 
-        payment, telegram_id = found
-        charge_id = payment.telegram_payment_charge_id
+    payment, telegram_id = found
+    charge_id = payment.telegram_payment_charge_id
 
-        try:
-            await callback.bot.refund_star_payment(
-                user_id=telegram_id,
-                telegram_payment_charge_id=charge_id,
-            )
-        except TelegramAPIError as error:
-            # Уже возвращённый в Telegram платёж нужно только отметить в базе.
-            if "CHARGE_ALREADY_REFUNDED" not in str(error):
-                logging.exception("Возврат не выполнен: charge_id=%s", charge_id)
-                await callback.message.answer(
-                    f"❌ Возврат не подтверждён: {error}\n\n"
-                    "Подписка не изменена. Можно повторить попытку."
-                )
-                return
+    # Сначала фиксируем намерение возврата в SQLite. Если процесс упадёт
+    # после ответа Telegram, незавершённая операция будет повторена при старте.
+    try:
+        async with billing_lock, async_session() as session:
+            async with session.begin():
+                marked = await mark_refund_pending(session, charge_id)
+    except Exception:
+        logging.exception("Не удалось подготовить возврат: charge_id=%s", charge_id)
+        await callback.message.answer(
+            "❌ Не удалось сохранить операцию возврата. Деньги не возвращались."
+        )
+        return
 
-        try:
-            async with async_session() as session:
-                async with session.begin():
-                    await register_refunded_payment(session, charge_id)
-        except Exception:
-            logging.exception(
-                "Звёзды возвращены, но база не обновлена: charge_id=%s",
-                charge_id,
-            )
-            await callback.message.answer(
-                "⚠️ Звёзды возвращены, но подписка не пересчитана. "
-                "Повтори возврат этого платежа: деньги второй раз не уйдут."
-            )
-            return
+    if not marked:
+        await callback.message.answer("Возврат уже выполнен или платёж не найден.")
+        return
+
+    completed = await complete_refund_with_telegram(
+        callback.bot,
+        payment,
+        telegram_id,
+    )
+    if not completed:
+        await callback.message.answer(
+            "⚠️ Возврат не завершён. Операция сохранена и будет повторена "
+            "автоматически после восстановления работы бота."
+        )
+        return
 
     await callback.message.edit_text(
         f"✅ Платёж №{payment_id} возвращён, подписка пересчитана."
     )
 
-    try:
-        await callback.bot.send_message(
-            telegram_id,
-            f"Тебе возвращено {payment.amount} ⭐. "
-            "Неиспользованные дни этого платежа убраны из подписки.",
+    # Уведомление хранится как отдельная незавершённая задача в БД;
+    # worker повторит отправку, если Telegram временно недоступен.
+    if not await deliver_refund_notification(callback.bot, charge_id):
+        await callback.message.answer(
+            "Возврат выполнен. Уведомление пользователю будет отправлено автоматически."
         )
-    except TelegramAPIError:
-        await callback.message.answer("Уведомить пользователя не удалось.")

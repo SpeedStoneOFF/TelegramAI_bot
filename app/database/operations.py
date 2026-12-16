@@ -818,6 +818,39 @@ async def get_payment_used_days(
     return max(0, -(-used // timedelta(days=1)))
 
 
+async def mark_refund_pending(
+    session: AsyncSession,
+    telegram_payment_charge_id: str,
+) -> bool:
+    """Атомарно резервирует возврат; повторный запрос не создаёт дубль."""
+    result = await session.execute(
+        update(Payment)
+        .where(
+            Payment.telegram_payment_charge_id == telegram_payment_charge_id,
+            Payment.is_refunded.is_(False),
+            Payment.refund_status == "none",
+        )
+        .values(refund_status="pending")
+    )
+    return result.rowcount == 1
+
+
+async def get_pending_refunds(
+    session: AsyncSession,
+) -> list[tuple[Payment, int]]:
+    """Возвращает возвраты, которые нужно завершить через Telegram API."""
+    result = await session.execute(
+        select(Payment, User.telegram_id)
+        .join(User, User.id == Payment.user_id)
+        .where(
+            Payment.refund_status == "pending",
+            Payment.is_refunded.is_(False),
+        )
+        .order_by(Payment.id)
+    )
+    return [(row[0], row[1]) for row in result.all()]
+
+
 async def register_refunded_payment(
     session: AsyncSession,
     telegram_payment_charge_id: str,
@@ -831,12 +864,19 @@ async def register_refunded_payment(
     )
     payment = result.scalar_one_or_none()
 
-    if payment is None or payment.is_refunded:
+    if payment is None:
+        return False
+    if payment.is_refunded:
+        # Повторное подтверждение безопасно и не меняет очередь повторно.
+        payment.refund_status = "completed"
+        await session.flush()
         return False
 
     now = get_utc_now()
     payment.is_refunded = True
+    payment.refund_status = "completed"
     payment.refunded_at = now
+    payment.refund_notification_sent = False
 
     periods = await get_access_periods(session, payment.user_id)
 

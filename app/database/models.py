@@ -4,6 +4,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -306,9 +307,23 @@ class Payment(Base):
         nullable=False,
     )
 
+    # none, pending, completed — состояние внешнего возврата.
+    refund_status: Mapped[str] = mapped_column(
+        String(20),
+        default="none",
+        nullable=False,
+    )
+
     refunded_at: Mapped[datetime | None] = mapped_column(
         DateTime,
         nullable=True,
+    )
+
+    # False означает, что уведомление о возврате ещё нужно доставить.
+    refund_notification_sent: Mapped[bool] = mapped_column(
+        Boolean,
+        default=True,
+        nullable=False,
     )
 
 class AccessPeriod(Base):
@@ -339,3 +354,47 @@ class DailyUsage(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     day: Mapped[str] = mapped_column(String(10))
     requests: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class AIUsage(Base):
+    """Статистика AI API и фактическое списание ProxyAPI в рублях."""
+
+    __tablename__ = "ai_usage"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id"), nullable=True, index=True
+    )
+    feature: Mapped[str] = mapped_column(String(30), default="chat")
+    model: Mapped[str] = mapped_column(String(100))
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    web_search_calls: Mapped[int] = mapped_column(Integer, default=0)
+    # NULL для старых записей или ответов, где провайдер не вернул сумму.
+    actual_cost_rub: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Устаревшее поле оставлено для совместимости со старой SQLite-базой.
+    estimated_cost_usd: Mapped[float] = mapped_column(default=0.0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(timezone.utc), index=True
+    )
+
+
+class OutgoingMessage(Base):
+    """Очередь исходящих сообщений для повторной доставки в Telegram."""
+
+    __tablename__ = "outgoing_messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id"), index=True
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    text: Mapped[str] = mapped_column(Text)
+    entities_json: Mapped[str] = mapped_column(Text, default="[]")
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(timezone.utc), index=True
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

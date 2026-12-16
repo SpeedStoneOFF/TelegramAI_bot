@@ -21,6 +21,8 @@ class Settings:
     openai_base_url: str
     support_contact: str
     daily_request_limit: int
+    ai_max_concurrent_requests: int
+    ai_max_output_tokens: int
 
 
 def get_settings() -> Settings:
@@ -43,6 +45,12 @@ def get_settings() -> Settings:
     if not daily_limit.isdigit() or int(daily_limit) < 1:
         raise ValueError("DAILY_REQUEST_LIMIT должен быть положительным числом")
 
+    def positive_int(name: str, default: str) -> int:
+        value = os.getenv(name, default)
+        if not value.isdigit() or int(value) < 1:
+            raise ValueError(f"{name} должен быть положительным целым числом")
+        return int(value)
+
     return Settings(
         bot_token=bot_token,
         openai_api_key=openai_api_key,
@@ -51,6 +59,8 @@ def get_settings() -> Settings:
         openai_base_url=os.getenv("OPENAI_BASE_URL") or "https://api.proxyapi.ru/v1",
         support_contact=os.getenv("SUPPORT_CONTACT", "").strip(),
         daily_request_limit=int(daily_limit),
+        ai_max_concurrent_requests=positive_int("AI_MAX_CONCURRENT_REQUESTS", "3"),
+        ai_max_output_tokens=positive_int("AI_MAX_OUTPUT_TOKENS", "2000"),
     )
 
 

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import json
 import time
 from collections import deque
 
@@ -9,6 +10,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from openai import RateLimitError, APIConnectionError, APIStatusError
 
 from app.database import async_session
+from app.database.models import AIUsage, OutgoingMessage
+from app.services.delivery import build_message_chunks, deliver_pending_messages
 from app.database.operations import (
     get_or_create_user,
     get_or_create_conversation,
@@ -232,35 +235,56 @@ async def process_message(message: Message):
             "content": message.text,
         })
 
-        answer, citations = await generate_response(history)
+        answer, citations, usage = await generate_response(history)
 
         if not answer.strip():
+            # Даже пустой ответ мог тарифицироваться провайдером.
+            async with async_session() as session:
+                async with session.begin():
+                    session.add(AIUsage(
+                        user_id=user_db_id,
+                        feature="chat",
+                        model=settings.openai_model,
+                        input_tokens=int(usage["input_tokens"]),
+                        output_tokens=int(usage["output_tokens"]),
+                        web_search_calls=int(usage["web_search_calls"]),
+                        actual_cost_rub=usage.get("actual_cost_rub"),
+                    ))
             await message.answer(
                 "Не получилось сформировать ответ. Попробуй переформулировать."
             )
             return
 
-        # Сохраняем переписку
+        # Сохраняем ответ, статистику и все части исходящего сообщения
+        # атомарно. Если Telegram недоступен, очередь останется в БД.
+        chunks = build_message_chunks(answer, citations)
         async with async_session() as session:
             async with session.begin():
-                await save_message(
-                    session,
-                    conversation_id,
-                    "user",
-                    message.text,
-                )
-
-                await save_message(
-                    session,
-                    conversation_id,
-                    "assistant",
-                    answer,
-                )
-
+                await save_message(session, conversation_id, "user", message.text)
+                await save_message(session, conversation_id, "assistant", answer)
                 if counts_towards_limit:
                     await add_daily_request(session, user_db_id)
 
-        await send_long_message(message, answer, citations)
+                session.add(AIUsage(
+                    user_id=user_db_id,
+                    feature="chat",
+                    model=settings.openai_model,
+                    input_tokens=int(usage["input_tokens"]),
+                    output_tokens=int(usage["output_tokens"]),
+                    web_search_calls=int(usage["web_search_calls"]),
+                    actual_cost_rub=usage.get("actual_cost_rub"),
+                ))
+                for chunk in chunks:
+                    session.add(OutgoingMessage(
+                        user_id=user_db_id,
+                        chat_id=message.chat.id,
+                        text=chunk["text"],
+                        entities_json=json.dumps(chunk["entities"], ensure_ascii=False),
+                        status="pending",
+                    ))
+
+        # Сразу пробуем доставить. При сбое запись остаётся в очереди.
+        await deliver_pending_messages(message.bot, user_id=user_db_id)
 
         # Пробуем обновить долгосрочную память
         try:
@@ -278,10 +302,23 @@ async def process_message(message: Message):
 
             # Обновляем память каждые 10 новых сообщений
             if len(new_messages) >= 10:
-                new_summary = await update_memory(
+                new_summary, memory_usage = await update_memory(
                     summary,
                     new_messages,
                 )
+
+                # Учитываем API-вызов независимо от того, удалось ли обновить память.
+                async with async_session() as session:
+                    async with session.begin():
+                        session.add(AIUsage(
+                            user_id=user_db_id,
+                            feature="memory",
+                            model=settings.openai_model,
+                            input_tokens=int(memory_usage["input_tokens"]),
+                            output_tokens=int(memory_usage["output_tokens"]),
+                            web_search_calls=int(memory_usage["web_search_calls"]),
+                            actual_cost_rub=memory_usage.get("actual_cost_rub"),
+                        ))
 
                 # Не отмечаем сообщения обработанными, если модель вернула
                 # пустую сводку: при следующем запросе попробуем ещё раз.
@@ -289,7 +326,6 @@ async def process_message(message: Message):
                     raise ValueError("Модель вернула пустую долгосрочную память.")
 
                 new_last_message_id = new_messages[-1]["id"]
-
                 async with async_session() as session:
                     async with session.begin():
                         await save_conversation_memory(

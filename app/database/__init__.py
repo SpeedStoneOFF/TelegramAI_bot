@@ -42,6 +42,17 @@ async def create_db():
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
 
+        # Добавляем фактическую стоимость ProxyAPI для существующих баз.
+        # NULL означает, что сумма не была получена (в том числе для старых записей).
+        ai_usage_result = await connection.execute(
+            text("PRAGMA table_info(ai_usage)")
+        )
+        ai_usage_columns = {row[1] for row in ai_usage_result.fetchall()}
+        if "actual_cost_rub" not in ai_usage_columns:
+            await connection.execute(
+                text("ALTER TABLE ai_usage ADD COLUMN actual_cost_rub FLOAT")
+            )
+
         result = await connection.execute(
             text("PRAGMA table_info(payments)")
         )
@@ -62,6 +73,24 @@ async def create_db():
                 text(
                     "ALTER TABLE payments "
                     "ADD COLUMN refunded_at DATETIME"
+                )
+            )
+
+        if "refund_status" not in columns:
+            await connection.execute(
+                text(
+                    "ALTER TABLE payments "
+                    "ADD COLUMN refund_status VARCHAR(20) NOT NULL DEFAULT 'none'"
+                )
+            )
+
+        if "refund_notification_sent" not in columns:
+            # Старые возвраты уже обрабатывались прежним кодом; не отправляем
+            # пользователям повторные уведомления задним числом.
+            await connection.execute(
+                text(
+                    "ALTER TABLE payments "
+                    "ADD COLUMN refund_notification_sent BOOLEAN NOT NULL DEFAULT 1"
                 )
             )
 
