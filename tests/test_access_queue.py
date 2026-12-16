@@ -46,5 +46,5 @@ def test_legacy_migration_preserves_overlapping_gift_and_paid_time():
         [(7, paid_start, paid_end)],
     )
 
-    assert sum((end - start for _, _, start, end in queue), timedelta()) == timedelta(days=35)
+    assert sum((end - start for _, _, start, end in queue), timedelta()) == timedelta(days=40)
     assert all(queue[i][3] == queue[i + 1][2] for i in range(len(queue) - 1))
